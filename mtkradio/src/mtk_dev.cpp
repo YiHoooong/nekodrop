@@ -299,10 +299,6 @@ bool MtkDevice::dma_disable(bool force, std::string &error) {
   wr(MT_WFDMA0_HOST_INT_ENA, 0);
   wr(MT_PCIE_MAC_INT_ENABLE, 0);
 
-  /* Bypass DMASHDL so TX rings (MCU/FWDL/Data) are not gated by zero quota! */
-  clear(MT_WFDMA0_GLO_CFG_EXT0, MT_WFDMA0_GLO_CFG_EXT0_CSR_TX_DMASHDL_EN);
-  set(MT_DMASHDL_SW_CONTROL, MT_DMASHDL_DMASHDL_BYPASS);
-
   if (force) {
     clear(MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST | MT_WFDMA0_RST_LOGIC_RST);
     set(MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST | MT_WFDMA0_RST_LOGIC_RST);
@@ -412,6 +408,10 @@ bool MtkDevice::dma_enable(std::string &error) {
           MT_WFDMA0_GLO_CFG_RX_WB_DDONE | MT_WFDMA0_GLO_CFG_CSR_DISP_BASE_PTR_CHAIN_EN |
           MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2);
 
+  /* Bypass DMASHDL AFTER WFDMA/DMASHDL reset so TX rings are not gated by zero quota. */
+  clear(MT_WFDMA0_GLO_CFG_EXT0, MT_WFDMA0_GLO_CFG_EXT0_CSR_TX_DMASHDL_EN);
+  set(MT_DMASHDL_SW_CONTROL, MT_DMASHDL_DMASHDL_BYPASS);
+
   set(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
   set(MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT);
 
@@ -501,12 +501,16 @@ bool MtkDevice::tx_ring_push(Ring &r, const void *data, size_t len, bool wait_do
     while (!(d[idx].ctrl & MT_DMA_CTL_DMA_DONE)) {
       if (now_ms() >= deadline) {
         log("tx_ring_push timeout ring=" + hex32(r.reg_base) +
+            " base=" + hex32(rr(r.reg_base + 0x0)) +
+            " cnt=" + std::to_string(rr(r.reg_base + 0x4)) +
             " cidx=" + std::to_string(rr(r.reg_base + 0x8)) +
             " didx=" + std::to_string(rr(r.reg_base + 0xc)) +
             " ctrl=" + hex32(d[idx].ctrl) +
             " glo=" + hex32(rr(MT_WFDMA0_GLO_CFG)) +
-            " misc=" + hex32(rr(MT_CONN_ON_MISC)) +
-            " lpctl=" + hex32(rr(MT_CONN_ON_LPCTL)));
+            " int_sta=" + hex32(rr(MT_WFDMA0_HOST_INT_STA)) +
+            " dmashdl=" + hex32(rr(MT_DMASHDL_SW_CONTROL)) +
+            " pcie_sta=" + hex32(_proxy.read32(0x11004)) +
+            " pcie_devsta=" + hex32(_proxy.read32(0x11088)));
         return false;
       }
       plat::sleep_ms(0);
