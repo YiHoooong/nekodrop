@@ -133,6 +133,7 @@ constexpr uint32_t MT_TOP_LPCR_HOST_DRV_OWN = bit(1);
 constexpr uint32_t MT_CONN_ON_LPCTL = 0x7c060010;
 constexpr uint32_t PCIE_LPCR_HOST_SET_OWN = bit(0);
 constexpr uint32_t PCIE_LPCR_HOST_CLR_OWN = bit(1);
+constexpr uint32_t PCIE_LPCR_HOST_OWN_SYNC = bit(2);
 
 constexpr uint32_t MT_CONN_ON_MISC = 0x7c0600f0;
 constexpr uint32_t MT_TOP_MISC_FW_STATE = genmask(2, 0);

@@ -174,6 +174,14 @@ bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned t
  * Probe & Power Management
  * -------------------------------------------------------------------------- */
 bool MtkDevice::driver_own(std::string &error) {
+  /* 1. Take CONN_INFRA host ownership (__mt792xe_mcu_drv_pmctrl). */
+  for (int i = 0; i < 10; i++) {
+    wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
+    plat::sleep_ms(2);
+    if (poll_reg(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC, 0, 50)) break;
+  }
+
+  /* 2. Take WF subsystem driver ownership (mt7921e_driver_own). */
   const uint32_t reg = remap_l1(MT_TOP_LPCR_HOST_BAND0);
   _proxy.write32(reg, MT_TOP_LPCR_HOST_DRV_OWN);
   const uint64_t deadline = now_ms() + 500;
@@ -181,7 +189,8 @@ bool MtkDevice::driver_own(std::string &error) {
     const uint32_t v = _proxy.read32(reg);
     if ((v & MT_TOP_LPCR_HOST_FW_OWN) == 0) return true;
     if (now_ms() >= deadline) {
-      error = "timeout waiting for driver own (LPCR=" + hex32(v) + ")";
+      error = "timeout waiting for driver own (LPCR=" + hex32(v) +
+              " LPCTL=" + hex32(rr(MT_CONN_ON_LPCTL)) + ")";
       return false;
     }
     plat::sleep_ms(1);
@@ -441,7 +450,16 @@ bool MtkDevice::tx_ring_push(Ring &r, const void *data, size_t len, bool wait_do
   if (wait_done) {
     const uint64_t deadline = now_ms() + 1000;
     while (!(d[idx].ctrl & MT_DMA_CTL_DMA_DONE)) {
-      if (now_ms() >= deadline) return false;
+      if (now_ms() >= deadline) {
+        log("tx_ring_push timeout ring=" + hex32(r.reg_base) +
+            " cidx=" + std::to_string(rr(r.reg_base + 0x8)) +
+            " didx=" + std::to_string(rr(r.reg_base + 0xc)) +
+            " ctrl=" + hex32(d[idx].ctrl) +
+            " glo=" + hex32(rr(MT_WFDMA0_GLO_CFG)) +
+            " misc=" + hex32(rr(MT_CONN_ON_MISC)) +
+            " lpctl=" + hex32(rr(MT_CONN_ON_LPCTL)));
+        return false;
+      }
       plat::sleep_ms(0);
     }
     tx_ring_reclaim(r);
