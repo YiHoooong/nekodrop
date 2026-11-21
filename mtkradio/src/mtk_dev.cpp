@@ -188,6 +188,15 @@ bool MtkDevice::driver_own(std::string &error) {
         return true;
       }
       if (now_ms() >= deadline) {
+        /* If WFSYS is already awake (WFSYS_RST valid, e.g. 0x11) but LPCTL is stuck at 0x4
+         * (OWN_SYNC latched while in ROM mode), allow proceeding to DMA & FW download so the
+         * booted RAM firmware can handle CLR_OWN and clear the latch. */
+        if (lpctl == PCIE_LPCR_HOST_OWN_SYNC && rst != 0xdeadfeedu && rst != 0xffffffffu &&
+            (rst & WFSYS_SW_INIT_DONE) != 0) {
+          log("note: LPCTL=0x00000004 (OWN_SYNC latched) but WFSYS_RST=" + hex32(rst) +
+              " is alive; continuing to boot FW to clear latch");
+          return true;
+        }
         error = "timeout waiting for driver own (LPCTL=" + hex32(lpctl) +
                 " WFSYS_RST=" + hex32(rst) + ")";
         return false;
@@ -214,7 +223,7 @@ bool MtkDevice::wfsys_reset(std::string &error) {
    * protection and latches OWN_SYNC=4 waiting for unloaded RAM firmware. */
   if (!driver_own(error)) return false;
 
-  const uint64_t deadline = now_ms() + 500;
+  const uint64_t deadline = now_ms() + 300;
   for (;;) {
     const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
     const uint32_t misc = rr(MT_CONN_ON_MISC);
@@ -223,6 +232,13 @@ bool MtkDevice::wfsys_reset(std::string &error) {
       return true;
     }
     if (now_ms() >= deadline) {
+      const uint32_t rst = rr(MT_WFSYS_SW_RST_B);
+      if (lpctl == PCIE_LPCR_HOST_OWN_SYNC && rst != 0xdeadfeedu &&
+          (rst & WFSYS_SW_INIT_DONE) != 0) {
+        log("note: ROM alive (WFSYS_RST=" + hex32(rst) + " LPCTL=" + hex32(lpctl) +
+            " MISC=" + hex32(misc) + "), proceeding to DMA & FW download");
+        return true;
+      }
       error = "timeout waiting for ROM PWR_ON after wfsys_reset (LPCTL=" + hex32(lpctl) +
               " MISC=" + hex32(misc) + ")";
       return false;
@@ -862,6 +878,14 @@ bool MtkDevice::load_firmware(const std::string &fw_dir, std::string &error) {
   if (!poll_reg(MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY, MT_TOP_MISC2_FW_N9_RDY, 1500)) {
     error = "timeout waiting for MT_TOP_MISC2_FW_N9_RDY (MISC=" + hex32(rr(MT_CONN_ON_MISC)) + ")";
     return false;
+  }
+
+  /* If LPCTL was latched at 0x4 before FW boot, ask the newly booted RAM firmware to clear it. */
+  if ((rr(MT_CONN_ON_LPCTL) & PCIE_LPCR_HOST_OWN_SYNC) != 0) {
+    wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
+    (void)poll_reg(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC, 0, 200);
+    log("post-FW CLR_OWN: LPCTL=" + hex32(rr(MT_CONN_ON_LPCTL)) +
+        " MISC=" + hex32(rr(MT_CONN_ON_MISC)));
   }
 
   _fw_loaded = true;
