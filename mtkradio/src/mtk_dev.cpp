@@ -174,11 +174,20 @@ bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned t
  * Probe & Power Management
  * -------------------------------------------------------------------------- */
 bool MtkDevice::driver_own(std::string &error) {
+  /* If already driver-owned (OWN_SYNC == 0 and WFSYS_RST valid), do NOT write CLR_OWN again:
+   * writing redundant CLR_OWN while in ROM mode can desync the ROM's LPCTL state machine. */
+  {
+    const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
+    const uint32_t rst = rr(MT_WFSYS_SW_RST_B);
+    if (lpctl != 0xdeadfeedu && (lpctl & PCIE_LPCR_HOST_OWN_SYNC) == 0 &&
+        rst != 0xdeadfeedu && rst != 0xffffffffu) {
+      return true;
+    }
+  }
+
   const uint64_t deadline = now_ms() + 500;
   for (;;) {
     wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
-    const uint32_t band0_reg = remap_l1(MT_TOP_LPCR_HOST_BAND0);
-    _proxy.write32(band0_reg, MT_TOP_LPCR_HOST_DRV_OWN);
 
     for (int i = 0; i < 50; i++) {
       const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
@@ -188,15 +197,6 @@ bool MtkDevice::driver_own(std::string &error) {
         return true;
       }
       if (now_ms() >= deadline) {
-        /* If WFSYS is already awake (WFSYS_RST valid, e.g. 0x11) but LPCTL is stuck at 0x4
-         * (OWN_SYNC latched while in ROM mode), allow proceeding to DMA & FW download so the
-         * booted RAM firmware can handle CLR_OWN and clear the latch. */
-        if (lpctl == PCIE_LPCR_HOST_OWN_SYNC && rst != 0xdeadfeedu && rst != 0xffffffffu &&
-            (rst & WFSYS_SW_INIT_DONE) != 0) {
-          log("note: LPCTL=0x00000004 (OWN_SYNC latched) but WFSYS_RST=" + hex32(rst) +
-              " is alive; continuing to boot FW to clear latch");
-          return true;
-        }
         error = "timeout waiting for driver own (LPCTL=" + hex32(lpctl) +
                 " WFSYS_RST=" + hex32(rst) + ")";
         return false;
@@ -207,44 +207,18 @@ bool MtkDevice::driver_own(std::string &error) {
 }
 
 bool MtkDevice::wfsys_reset(std::string &error) {
-  if (!driver_own(error)) return false;
-
+  /* Exact match to upstream mt792x_wfsys_reset_default():
+   * toggle WFSYS_SW_RST_B and wait for WFSYS_SW_INIT_DONE + 50 ms ROM boot.
+   * Do NOT write SET_OWN or redundant CLR_OWN, and do NOT poll MISC==1 (it stays 0 until FW). */
   clear(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
   plat::sleep_ms(50);
   set(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
-  plat::sleep_ms(50);
   if (!poll_reg(MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 500)) {
     error = "timeout waiting for WFSYS_SW_INIT_DONE (RST=" + hex32(rr(MT_WFSYS_SW_RST_B)) + ")";
     return false;
   }
-
-  /* Take driver ownership (CLR_OWN=2) after 50 ms ROM boot so ROM enters FW_PWR_ON (MISC=1).
-   * Never write PCIE_LPCR_HOST_SET_OWN (1) in ROM mode: that triggers CONN_INFRA sleep
-   * protection and latches OWN_SYNC=4 waiting for unloaded RAM firmware. */
-  if (!driver_own(error)) return false;
-
-  const uint64_t deadline = now_ms() + 300;
-  for (;;) {
-    const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
-    const uint32_t misc = rr(MT_CONN_ON_MISC);
-    if (lpctl != 0xdeadfeedu && (lpctl & PCIE_LPCR_HOST_OWN_SYNC) == 0 &&
-        misc != 0xdeadfeedu && (misc & MT_TOP_MISC2_FW_PWR_ON) == MT_TOP_MISC2_FW_PWR_ON) {
-      return true;
-    }
-    if (now_ms() >= deadline) {
-      const uint32_t rst = rr(MT_WFSYS_SW_RST_B);
-      if (lpctl == PCIE_LPCR_HOST_OWN_SYNC && rst != 0xdeadfeedu &&
-          (rst & WFSYS_SW_INIT_DONE) != 0) {
-        log("note: ROM alive (WFSYS_RST=" + hex32(rst) + " LPCTL=" + hex32(lpctl) +
-            " MISC=" + hex32(misc) + "), proceeding to DMA & FW download");
-        return true;
-      }
-      error = "timeout waiting for ROM PWR_ON after wfsys_reset (LPCTL=" + hex32(lpctl) +
-              " MISC=" + hex32(misc) + ")";
-      return false;
-    }
-    plat::sleep_ms(1);
-  }
+  plat::sleep_ms(50);
+  return true;
 }
 
 bool MtkDevice::probe(std::string &error) {
