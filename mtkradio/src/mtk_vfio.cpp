@@ -2,19 +2,26 @@
 /*
  * Linux vfio-pci backend implementing nekodrop's RegProxy and mtk::DmaPool32
  * so mtk_dev.cpp can be brought up and verified directly on real MT7922 hardware
- * on Linux (with IOMMU-isolated 32-bit DMA) before testing on Windows.
+ * on Linux (with IOMMU-isolated 32-bit DMA, or 1:1 IOMMU identity + pagemap
+ * under MTK_USE_SYSFS=1) before testing on Windows.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <fcntl.h>
 #include <linux/vfio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/sysinfo.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -92,8 +99,23 @@ bool RegProxy::open(std::string &error) {
   _device = read_sysfs_hex16("/sys/bus/pci/devices/" + bdf + "/device");
   _subsystem = read_sysfs_hex16("/sys/bus/pci/devices/" + bdf + "/subsystem_device");
 
-  /* Direct sysfs resource0 fallback for --probe when BIOS enforces 1:1 IOMMU (rejecting VFIO). */
+  /* Direct sysfs resource0 fallback when BIOS enforces 1:1 IOMMU (with identity mapping). */
   if (std::getenv("MTK_USE_SYSFS")) {
+    const std::string cfg_path = "/sys/bus/pci/devices/" + bdf + "/config";
+    int cfg_fd = ::open(cfg_path.c_str(), O_RDWR);
+    if (cfg_fd >= 0) {
+      uint16_t cmd = 0;
+      if (pread(cfg_fd, &cmd, sizeof(cmd), 0x04) == sizeof(cmd)) {
+        cmd |= 0x0006u; /* PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER */
+        if (pwrite(cfg_fd, &cmd, sizeof(cmd), 0x04) != sizeof(cmd)) {
+          close(cfg_fd);
+          error = "pwrite(" + cfg_path + ") failed: " + std::strerror(errno);
+          return false;
+        }
+      }
+      close(cfg_fd);
+    }
+
     const std::string rpath = "/sys/bus/pci/devices/" + bdf + "/resource0";
     g_vfio.dev_fd = ::open(rpath.c_str(), O_RDWR | O_SYNC);
     if (g_vfio.dev_fd < 0) {
@@ -171,7 +193,8 @@ bool RegProxy::open(std::string &error) {
     uint16_t cmd = 0;
     if (pread(g_vfio.dev_fd, &cmd, sizeof(cmd), cfg_info.offset + 0x04) == sizeof(cmd)) {
       cmd |= 0x0006u; /* PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER */
-      (void)pwrite(g_vfio.dev_fd, &cmd, sizeof(cmd), cfg_info.offset + 0x04);
+      [[maybe_unused]] ssize_t rc =
+          pwrite(g_vfio.dev_fd, &cmd, sizeof(cmd), cfg_info.offset + 0x04);
     }
   }
 
@@ -240,13 +263,39 @@ bool RegProxy::set_close_ops(const std::vector<RegOp> &ops) {
 }
 
 /* --------------------------------------------------------------------------
- * mtk::DmaPool32 implementation over VFIO Type1 IOMMU (contiguous 32-bit IOVA)
+ * mtk::DmaPool32 implementation over VFIO Type1 IOMMU or sysfs 1:1 pagemap
  * -------------------------------------------------------------------------- */
 namespace mtk {
 
 namespace {
 constexpr uint32_t kVfioIovaBase = 0x10000000u; /* 256 MiB, well below 4 GiB */
 size_t g_vfio_dma_bytes = 0;
+size_t g_sysfs_dma_bytes = 0;
+
+size_t available_ram_bytes() {
+  std::ifstream f("/proc/meminfo");
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.rfind("MemAvailable:", 0) == 0) {
+      std::istringstream iss(line.substr(13));
+      size_t kb = 0;
+      if (iss >> kb) return kb * 1024ULL;
+    }
+  }
+  struct sysinfo si{};
+  if (sysinfo(&si) == 0) return static_cast<size_t>(si.freeram) * si.mem_unit;
+  return 512ULL << 20;
+}
+
+struct LowPage {
+  uintptr_t pfn;
+  uint8_t *va;
+};
+
+struct BatchMap {
+  void *ptr;
+  size_t bytes;
+};
 } // namespace
 
 DmaPool32::~DmaPool32() {
@@ -262,14 +311,131 @@ DmaPool32::~DmaPool32() {
     _view = nullptr;
     g_vfio_dma_bytes = 0;
   }
+  if (_view && g_sysfs_dma_bytes) {
+    munlock(_view, g_sysfs_dma_bytes);
+    munmap(_view, g_sysfs_dma_bytes);
+    _view = nullptr;
+    g_sysfs_dma_bytes = 0;
+  }
 }
 
 bool DmaPool32::init(size_t want_pages, size_t min_pages, std::string &error) {
-  (void)min_pages;
   if (g_vfio.container_fd < 0) {
-    error = "VFIO container not open";
-    return false;
+    if (!std::getenv("MTK_USE_SYSFS")) {
+      error = "VFIO container not open";
+      return false;
+    }
+
+    int pagemap_fd = ::open("/proc/self/pagemap", O_RDONLY);
+    if (pagemap_fd < 0) {
+      error = std::string("open(/proc/self/pagemap) failed: ") + std::strerror(errno);
+      return false;
+    }
+
+    const size_t avail = available_ram_bytes();
+    const size_t max_hold_pages = (avail * 3 / 4) / kPageBytes;
+    constexpr size_t kBatchPages = 4096; /* 16 MiB per batch */
+    const size_t batch_bytes = kBatchPages * kPageBytes;
+
+    std::vector<BatchMap> batches;
+    std::vector<LowPage> low_pages;
+    std::vector<uint64_t> pme(kBatchPages);
+    size_t high_pages = 0;
+
+    auto release_batches = [&]() {
+      for (const auto &b : batches) {
+        munlock(b.ptr, b.bytes);
+        munmap(b.ptr, b.bytes);
+      }
+      batches.clear();
+    };
+
+    while (low_pages.size() < want_pages && high_pages < max_hold_pages) {
+      void *mem = mmap(nullptr, batch_bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (mem == MAP_FAILED) break;
+
+      volatile uint8_t *vp = static_cast<volatile uint8_t *>(mem);
+      for (size_t i = 0; i < kBatchPages; i++) vp[i * kPageBytes] = 0;
+      if (mlock(mem, batch_bytes) < 0) {
+        munmap(mem, batch_bytes);
+        break;
+      }
+
+      const off_t pm_off =
+          static_cast<off_t>((reinterpret_cast<uintptr_t>(mem) / kPageBytes) * sizeof(uint64_t));
+      const ssize_t pm_bytes = static_cast<ssize_t>(kBatchPages * sizeof(uint64_t));
+      if (pread(pagemap_fd, pme.data(), pm_bytes, pm_off) != pm_bytes) {
+        munlock(mem, batch_bytes);
+        munmap(mem, batch_bytes);
+        break;
+      }
+
+      batches.push_back({mem, batch_bytes});
+      for (size_t i = 0; i < kBatchPages; i++) {
+        const uint64_t entry = pme[i];
+        if (!(entry & (1ULL << 63))) continue; /* not present */
+        const uintptr_t pfn = static_cast<uintptr_t>(entry & ((1ULL << 55) - 1));
+        if (pfn > 0 && pfn < kMaxPfn32) {
+          low_pages.push_back({pfn, static_cast<uint8_t *>(mem) + i * kPageBytes});
+        } else {
+          high_pages++;
+        }
+      }
+    }
+    close(pagemap_fd);
+
+    if (low_pages.size() < min_pages) {
+      release_batches();
+      error = "only " + std::to_string(low_pages.size()) +
+              " lockable 4 KiB pages below 4 GiB (" + std::to_string(min_pages) + " needed)";
+      return false;
+    }
+
+    std::sort(low_pages.begin(), low_pages.end(),
+              [](const LowPage &a, const LowPage &b) { return a.pfn < b.pfn; });
+
+    const size_t keep = low_pages.size();
+    const size_t view_bytes = keep * kPageBytes;
+    void *view = mmap(nullptr, view_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (view == MAP_FAILED) {
+      release_batches();
+      error = std::string("mmap(_view) failed: ") + std::strerror(errno);
+      return false;
+    }
+
+    for (size_t i = 0; i < keep; i++) {
+      void *dst = static_cast<uint8_t *>(view) + i * kPageBytes;
+      void *res = mremap(low_pages[i].va, kPageBytes, kPageBytes, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+      if (res == MAP_FAILED) {
+        munmap(view, view_bytes);
+        release_batches();
+        error = std::string("mremap DMA page failed: ") + std::strerror(errno);
+        return false;
+      }
+    }
+
+    release_batches();
+    if (mlock(view, view_bytes) < 0) {
+      munmap(view, view_bytes);
+      error = std::string("mlock(_view) failed: ") + std::strerror(errno);
+      return false;
+    }
+
+    _view = static_cast<uint8_t *>(view);
+    g_sysfs_dma_bytes = view_bytes;
+    _frames.resize(keep);
+    for (size_t i = 0; i < keep; i++) _frames[i] = low_pages[i].pfn;
+    _taken.assign(keep, false);
+    _cursor = 0;
+    _back = keep;
+    _spare.clear();
+    _part = SIZE_MAX;
+    _part_used = 0;
+    _used_pages = 0;
+    return true;
   }
+
   const size_t bytes = want_pages * kPageBytes;
   void *mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) {
@@ -305,18 +471,28 @@ bool DmaPool32::init(size_t want_pages, size_t min_pages, std::string &error) {
 DmaBuf DmaPool32::page_at(size_t index) {
   DmaBuf b;
   b.va = _view + index * kPageBytes;
-  b.pa = kVfioIovaBase + static_cast<uint32_t>(index * kPageBytes);
+  b.pa = static_cast<uint32_t>(_frames[index] * kPageBytes);
   b.size = kPageBytes;
   std::memset(b.va, 0, kPageBytes);
   return b;
 }
 
 DmaBuf DmaPool32::alloc_page() {
-  if (_cursor >= _back) return {};
-  const size_t i = _cursor++;
-  _taken[i] = true;
-  _used_pages++;
-  return page_at(i);
+  if (!_spare.empty()) {
+    const size_t i = _spare.back();
+    _spare.pop_back();
+    _taken[i] = true;
+    _used_pages++;
+    return page_at(i);
+  }
+  while (_back > _cursor) {
+    const size_t i = --_back;
+    if (_taken[i] || !_frames[i]) continue;
+    _taken[i] = true;
+    _used_pages++;
+    return page_at(i);
+  }
+  return {};
 }
 
 DmaBuf DmaPool32::alloc(size_t size, size_t align) {
@@ -328,7 +504,7 @@ DmaBuf DmaPool32::alloc(size_t size, size_t align) {
       if (off + size <= kPageBytes) {
         DmaBuf b;
         b.va = _view + _part * kPageBytes + off;
-        b.pa = kVfioIovaBase + static_cast<uint32_t>(_part * kPageBytes + off);
+        b.pa = static_cast<uint32_t>(_frames[_part] * kPageBytes + off);
         b.size = size;
         std::memset(b.va, 0, size);
         _part_used = off + size;
@@ -344,17 +520,36 @@ DmaBuf DmaPool32::alloc(size_t size, size_t align) {
   }
 
   const size_t need = (size + kPageBytes - 1) / kPageBytes;
-  if (_cursor + need > _back) return {};
-  const size_t start = _cursor;
-  for (size_t k = 0; k < need; k++) _taken[start + k] = true;
-  _cursor += need;
-  _used_pages += need;
-  DmaBuf b;
-  b.va = _view + start * kPageBytes;
-  b.pa = kVfioIovaBase + static_cast<uint32_t>(start * kPageBytes);
-  b.size = size;
-  std::memset(b.va, 0, need * kPageBytes);
-  return b;
+  if (need == 1) {
+    DmaBuf p = alloc_page();
+    if (p) p.size = size;
+    return p;
+  }
+
+  while (_cursor + need <= _back) {
+    size_t run = 1;
+    while (run < need && _cursor + run < _back &&
+           !_taken[_cursor + run] && _frames[_cursor + run] == _frames[_cursor + run - 1] + 1) {
+      run++;
+    }
+    if (run == need && !_taken[_cursor]) {
+      const size_t start = _cursor;
+      for (size_t k = 0; k < need; k++) _taken[start + k] = true;
+      _cursor += need;
+      _used_pages += need;
+      DmaBuf b;
+      b.va = _view + start * kPageBytes;
+      b.pa = static_cast<uint32_t>(_frames[start] * kPageBytes);
+      b.size = size;
+      std::memset(b.va, 0, need * kPageBytes);
+      return b;
+    }
+    for (size_t k = 0; k < run; k++) {
+      if (!_taken[_cursor + k]) _spare.push_back(_cursor + k);
+    }
+    _cursor += run;
+  }
+  return {};
 }
 
 void DmaPool32::trim() {}

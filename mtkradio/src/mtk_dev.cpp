@@ -164,7 +164,7 @@ bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned t
   const uint64_t deadline = now_ms() + timeout_ms;
   for (;;) {
     const uint32_t v = rr(addr);
-    if ((v & mask) == want) return true;
+    if (v != 0xdeadfeedu && v != 0xffffffffu && (v & mask) == want) return true;
     if (now_ms() >= deadline) return false;
     plat::sleep_ms(1);
   }
@@ -174,31 +174,61 @@ bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned t
  * Probe & Power Management
  * -------------------------------------------------------------------------- */
 bool MtkDevice::driver_own(std::string &error) {
-  /* Take WF subsystem driver ownership (mt7921e_driver_own). */
-  const uint32_t reg = remap_l1(MT_TOP_LPCR_HOST_BAND0);
-  _proxy.write32(reg, MT_TOP_LPCR_HOST_DRV_OWN);
   const uint64_t deadline = now_ms() + 500;
   for (;;) {
-    const uint32_t v = _proxy.read32(reg);
-    if ((v & MT_TOP_LPCR_HOST_FW_OWN) == 0) return true;
-    if (now_ms() >= deadline) {
-      error = "timeout waiting for driver own (LPCR=" + hex32(v) +
-              " LPCTL=" + hex32(rr(MT_CONN_ON_LPCTL)) + ")";
-      return false;
+    wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
+    const uint32_t band0_reg = remap_l1(MT_TOP_LPCR_HOST_BAND0);
+    _proxy.write32(band0_reg, MT_TOP_LPCR_HOST_DRV_OWN);
+
+    for (int i = 0; i < 50; i++) {
+      const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
+      const uint32_t rst = rr(MT_WFSYS_SW_RST_B);
+      if (lpctl != 0xdeadfeedu && (lpctl & PCIE_LPCR_HOST_OWN_SYNC) == 0 &&
+          rst != 0xdeadfeedu && rst != 0xffffffffu) {
+        return true;
+      }
+      if (now_ms() >= deadline) {
+        error = "timeout waiting for driver own (LPCTL=" + hex32(lpctl) +
+                " WFSYS_RST=" + hex32(rst) + ")";
+        return false;
+      }
+      plat::sleep_ms(1);
     }
-    plat::sleep_ms(1);
   }
 }
 
 bool MtkDevice::wfsys_reset(std::string &error) {
+  if (!driver_own(error)) return false;
+
   clear(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
   plat::sleep_ms(50);
   set(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+  plat::sleep_ms(50);
   if (!poll_reg(MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 500)) {
-    error = "timeout waiting for WFSYS_SW_INIT_DONE";
+    error = "timeout waiting for WFSYS_SW_INIT_DONE (RST=" + hex32(rr(MT_WFSYS_SW_RST_B)) + ")";
     return false;
   }
-  return true;
+
+  /* Take driver ownership (CLR_OWN=2) after 50 ms ROM boot so ROM enters FW_PWR_ON (MISC=1).
+   * Never write PCIE_LPCR_HOST_SET_OWN (1) in ROM mode: that triggers CONN_INFRA sleep
+   * protection and latches OWN_SYNC=4 waiting for unloaded RAM firmware. */
+  if (!driver_own(error)) return false;
+
+  const uint64_t deadline = now_ms() + 500;
+  for (;;) {
+    const uint32_t lpctl = rr(MT_CONN_ON_LPCTL);
+    const uint32_t misc = rr(MT_CONN_ON_MISC);
+    if (lpctl != 0xdeadfeedu && (lpctl & PCIE_LPCR_HOST_OWN_SYNC) == 0 &&
+        misc != 0xdeadfeedu && (misc & MT_TOP_MISC2_FW_PWR_ON) == MT_TOP_MISC2_FW_PWR_ON) {
+      return true;
+    }
+    if (now_ms() >= deadline) {
+      error = "timeout waiting for ROM PWR_ON after wfsys_reset (LPCTL=" + hex32(lpctl) +
+              " MISC=" + hex32(misc) + ")";
+      return false;
+    }
+    plat::sleep_ms(1);
+  }
 }
 
 bool MtkDevice::probe(std::string &error) {
@@ -331,9 +361,11 @@ bool MtkDevice::alloc_rx_ring(Ring &r, uint32_t reg_base, uint32_t count, std::s
 }
 
 void MtkDevice::program_ring(const Ring &r, bool is_rx) {
+  (void)is_rx;
   wr(r.reg_base + 0x0, r.desc_buf.pa);
   wr(r.reg_base + 0x4, r.count);
-  wr(r.reg_base + 0x8, is_rx ? (r.count - 1) : 0);
+  wr(r.reg_base + 0x8, 0);
+  wr(r.reg_base + 0xc, 0);
 }
 
 bool MtkDevice::dma_enable(std::string &error) {
@@ -366,6 +398,11 @@ bool MtkDevice::dma_enable(std::string &error) {
 
   set(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
   set(MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT);
+
+  /* Kick RX rings after WFDMA pointer reset and global enable. */
+  wr(_rx_mcu.reg_base + 0x8, _rx_mcu.count - 1);
+  wr(_rx_mcu_wa.reg_base + 0x8, _rx_mcu_wa.count - 1);
+  wr(_rx_data.reg_base + 0x8, _rx_data.count - 1);
 
   /* Keep host interrupts disabled (polling mode), clear any stale status. */
   wr(MT_WFDMA0_HOST_INT_ENA, 0);
@@ -521,8 +558,13 @@ bool MtkDevice::mcu_send(uint8_t cid, uint8_t ext_cid, uint8_t set_query,
   if (_mcu_seq == 0) _mcu_seq = 1;
   const uint8_t seq = _mcu_seq;
 
-  std::vector<uint8_t> msg(sizeof(MtkMcuTxd) + len, 0);
-  if (len && payload) std::memcpy(msg.data() + sizeof(MtkMcuTxd), payload, len);
+  std::vector<uint8_t> msg(sizeof(MtkMcuTxd), 0);
+  if (len && payload) {
+    const auto *p = static_cast<const uint8_t *>(payload);
+    msg.insert(msg.end(), p, p + len);
+  } else if (len) {
+    msg.resize(sizeof(MtkMcuTxd) + len, 0);
+  }
 
   auto *txd = reinterpret_cast<MtkMcuTxd *>(msg.data());
   txd->txd[0] = field_prep(MT_TXD0_TX_BYTES, static_cast<uint32_t>(msg.size())) |
@@ -555,8 +597,13 @@ bool MtkDevice::mcu_send_uni(uint16_t cid, const void *payload, size_t len,
   if (_mcu_seq == 0) _mcu_seq = 1;
   const uint8_t seq = _mcu_seq;
 
-  std::vector<uint8_t> msg(sizeof(MtkMcuUniTxd) + len, 0);
-  if (len && payload) std::memcpy(msg.data() + sizeof(MtkMcuUniTxd), payload, len);
+  std::vector<uint8_t> msg(sizeof(MtkMcuUniTxd), 0);
+  if (len && payload) {
+    const auto *p = static_cast<const uint8_t *>(payload);
+    msg.insert(msg.end(), p, p + len);
+  } else if (len) {
+    msg.resize(sizeof(MtkMcuUniTxd) + len, 0);
+  }
 
   auto *txd = reinterpret_cast<MtkMcuUniTxd *>(msg.data());
   txd->txd[0] = field_prep(MT_TXD0_TX_BYTES, static_cast<uint32_t>(msg.size())) |
@@ -787,14 +834,19 @@ bool MtkDevice::load_firmware(const std::string &fw_dir, std::string &error) {
   wr(MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
   set(MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS);
 
-  /* Restart download engine (mt76_connac_mcu_restart: NIC_POWER_CTRL power_mode=1). */
-  struct {
-    uint8_t power_mode;
-    uint8_t rsv[3];
-  } rst_req{1, {0, 0, 0}};
-  (void)mcu_send(MCU_CMD_NIC_POWER_CTRL, 0, MCU_Q_NA, &rst_req, sizeof(rst_req), false);
-  if (!poll_reg(MT_CONN_ON_MISC, MT_TOP_MISC_FW_STATE, MT_TOP_MISC2_FW_PWR_ON, 1000)) {
-    log("note: MT_CONN_ON_MISC=" + hex32(rr(MT_CONN_ON_MISC)) + " before patch load");
+  /* Restart download engine only if firmware N9 is still running (skip if already in ROM state). */
+  const uint32_t misc = rr(MT_CONN_ON_MISC);
+  if ((misc & MT_TOP_MISC2_FW_N9_ON) != 0) {
+    struct {
+      uint8_t power_mode;
+      uint8_t rsv[3];
+    } rst_req{1, {0, 0, 0}};
+    (void)mcu_send(MCU_CMD_NIC_POWER_CTRL, 0, MCU_Q_NA, &rst_req, sizeof(rst_req), false);
+    if (!poll_reg(MT_CONN_ON_MISC, MT_TOP_MISC_FW_STATE, MT_TOP_MISC2_FW_PWR_ON, 1000)) {
+      log("note: MT_CONN_ON_MISC=" + hex32(rr(MT_CONN_ON_MISC)) + " before patch load");
+    }
+  } else {
+    log("ROM ready (MT_CONN_ON_MISC=" + hex32(misc) + "), skipping NIC_POWER_CTRL");
   }
 
   std::string patch_file = "WIFI_MT7922_patch_mcu_1_1_hdr.bin";
@@ -863,9 +915,9 @@ bool MtkDevice::hard_reset(std::string &error) {
   plat::sleep_ms(20);
   l1_wr(MT_CBTOP_RGU_WF_SUBSYS_RST, v & ~MT_CBTOP_RGU_WF_SUBSYS_RST_WF_WHOLE_PATH);
   plat::sleep_ms(50);
-  (void)wfsys_reset(error);
-  wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_SET_OWN);
-  log("hard reset complete.");
+  if (!wfsys_reset(error)) return false;
+  log("hard reset complete (LPCTL=" + hex32(rr(MT_CONN_ON_LPCTL)) +
+      " MISC=" + hex32(rr(MT_CONN_ON_MISC)) + ").");
   return true;
 }
 
@@ -1149,7 +1201,7 @@ void MtkDevice::close() {
   if (_dma_running && _proxy.is_open()) {
     std::string err;
     dma_disable(false, err);
-    wfsys_reset(err);
+    (void)wfsys_reset(err);
   }
   _dma_running = false;
   _fw_loaded = false;
