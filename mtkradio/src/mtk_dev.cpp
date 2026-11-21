@@ -223,7 +223,10 @@ bool MtkDevice::probe(std::string &error) {
 
   _chip_id = l1_rr(MT_HW_CHIPID) & 0xffffu;
   _hw_rev = l1_rr(MT_HW_REV) & 0xffu;
-  log("MTK chip_id=" + hex32(_chip_id) + " hw_rev=" + hex32(_hw_rev));
+  const uint32_t pcie_cmd = _proxy.read32(0x11004);
+  const uint32_t pcie_pm = _proxy.read32(MT_PCIE_MAC_PM);
+  log("MTK chip_id=" + hex32(_chip_id) + " hw_rev=" + hex32(_hw_rev) +
+      " pcie_cfg_cmd=" + hex32(pcie_cmd) + " pcie_pm=" + hex32(pcie_pm));
 
   if (_chip_id != 0x7922 && _chip_id != 0x7961 && _chip_id != 0x7920) {
     error = "unexpected MediaTek chip_id " + hex32(_chip_id);

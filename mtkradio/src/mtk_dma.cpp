@@ -68,7 +68,7 @@ bool DmaPool32::init(size_t want_pages, size_t min_pages, std::string &error) {
   ms.dwLength = sizeof(ms);
   size_t max_high_pages = 262144; /* 1 GiB fallback */
   if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > (512ULL << 20)) {
-    max_high_pages = static_cast<size_t>((ms.ullAvailPhys * 6 / 10) / kPageBytes);
+    max_high_pages = static_cast<size_t>((ms.ullAvailPhys * 85 / 100) / kPageBytes);
   }
 
   constexpr size_t kBatchPages = 65536; /* 256 MiB per batch */
