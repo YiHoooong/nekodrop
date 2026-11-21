@@ -412,6 +412,7 @@ constexpr uint16_t mcu_pq_id(uint16_t p, uint16_t q) {
 /* Standard MCU Command IDs */
 constexpr uint8_t MCU_CMD_TARGET_ADDRESS_LEN_REQ = 0x01;
 constexpr uint8_t MCU_CMD_FW_START_REQ = 0x02;
+constexpr uint8_t MCU_CMD_NIC_POWER_CTRL = 0x04;
 constexpr uint8_t MCU_CMD_PATCH_START_REQ = 0x05;
 constexpr uint8_t MCU_CMD_PATCH_FINISH_REQ = 0x07;
 constexpr uint8_t MCU_CMD_PATCH_SEM_CONTROL = 0x10;

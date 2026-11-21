@@ -565,7 +565,13 @@ bool MtkDevice::mcu_send_scatter(const uint8_t *data, size_t len, std::string &e
   while (off < len) {
     const size_t n = std::min(kChunk, len - off);
     if (!tx_ring_push(_tx_fwdl, data + off, n, true)) {
-      error = "FWDL scatter TX failed at offset " + std::to_string(off);
+      const uint32_t cidx = rr(_tx_fwdl.reg_base + 0x8);
+      const uint32_t didx = rr(_tx_fwdl.reg_base + 0xc);
+      const uint32_t glo = rr(MT_WFDMA0_GLO_CFG);
+      const uint32_t misc = rr(MT_CONN_ON_MISC);
+      error = "FWDL scatter TX failed at offset " + std::to_string(off) +
+              " (cidx=" + std::to_string(cidx) + " didx=" + std::to_string(didx) +
+              " glo=" + hex32(glo) + " misc=" + hex32(misc) + ")";
       return false;
     }
     off += n;
@@ -762,10 +768,14 @@ bool MtkDevice::load_firmware(const std::string &fw_dir, std::string &error) {
   wr(MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
   set(MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS);
 
-  /* Restart download engine in case FW was previously running. */
-  (void)mcu_send(MCU_CMD_RESTART_DL_REQ, 0, MCU_Q_NA, nullptr, 0, false);
+  /* Restart download engine (mt76_connac_mcu_restart: NIC_POWER_CTRL power_mode=1). */
+  struct {
+    uint8_t power_mode;
+    uint8_t rsv[3];
+  } rst_req{1, {0, 0, 0}};
+  (void)mcu_send(MCU_CMD_NIC_POWER_CTRL, 0, MCU_Q_NA, &rst_req, sizeof(rst_req), false);
   if (!poll_reg(MT_CONN_ON_MISC, MT_TOP_MISC_FW_STATE, MT_TOP_MISC2_FW_PWR_ON, 1000)) {
-    log("note: MT_CONN_ON_MISC not in FW_PWR_ON before patch load (continuing)");
+    log("note: MT_CONN_ON_MISC=" + hex32(rr(MT_CONN_ON_MISC)) + " before patch load");
   }
 
   std::string patch_file = "WIFI_MT7922_patch_mcu_1_1_hdr.bin";
@@ -829,6 +839,9 @@ bool MtkDevice::mac_init(std::string &error) {
 bool MtkDevice::open(const Options &options, std::string &error) {
   _verbose = options.verbose;
   if (!probe(error)) return false;
+  /* Reset WF subsystem out of any previous OS driver firmware state into clean ROM boot. */
+  if (!wfsys_reset(error)) return false;
+  if (!driver_own(error)) return false;
   if (!dma_init(error)) return false;
   if (!load_firmware(options.firmware_dir, error)) return false;
   if (!mac_init(error)) return false;
