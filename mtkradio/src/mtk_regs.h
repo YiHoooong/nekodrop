@@ -188,7 +188,12 @@ constexpr uint32_t MT_WFDMA0_GLO_CFG_OMIT_TX_INFO = bit(28);
 constexpr uint32_t MT_WFDMA0_GLO_CFG_CLK_GAT_DIS = bit(30);
 
 constexpr uint32_t MT_WFDMA0_RST_DTX_PTR = MT_WFDMA0(0x20c);
+constexpr uint32_t MT_WFDMA0_GLO_CFG_EXT0 = MT_WFDMA0(0x2b0);
+constexpr uint32_t MT_WFDMA0_GLO_CFG_EXT0_CSR_TX_DMASHDL_EN = bit(6);
 constexpr uint32_t MT_WFDMA0_PRI_DLY_INT_CFG0 = MT_WFDMA0(0x2f0);
+
+constexpr uint32_t MT_DMASHDL_SW_CONTROL = 0x7c026004;
+constexpr uint32_t MT_DMASHDL_DMASHDL_BYPASS = bit(28);
 
 /* Ring register bases (each ring occupies 0x10 bytes: desc_base, ring_size, cpu_idx, dma_idx) */
 constexpr uint32_t MT_TX_RING_BASE = MT_WFDMA0(0x300);
