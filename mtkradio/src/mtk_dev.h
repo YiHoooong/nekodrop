@@ -55,6 +55,9 @@ public:
   /* Safe hardware probe: opens RegProxy, reads MT_HW_CHIPID/REV, tests driver-own. */
   bool probe(std::string &error);
 
+  /* Hardware RGU whole-subsystem reset + release ownership (helps OEM mtkwlex rebind). */
+  bool hard_reset(std::string &error);
+
   /* Full bring-up: probe + 32-bit DMA pool + WFDMA rings + firmware download + MAC init. */
   bool open(const Options &options, std::string &error);
 

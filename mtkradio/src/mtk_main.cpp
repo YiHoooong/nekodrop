@@ -121,6 +121,7 @@ int main(int argc, char **argv) {
   timeBeginPeriod(1);
 
   bool probe_only = false;
+  bool reset_only = false;
   bool boot_test = false;
   uint8_t channel = 149;
   unsigned width = 80;
@@ -132,6 +133,8 @@ int main(int argc, char **argv) {
     const auto next_val = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
     if (a == "--probe") {
       probe_only = true;
+    } else if (a == "--reset") {
+      reset_only = true;
     } else if (a == "--boot-test") {
       boot_test = true;
     } else if (a == "--width") {
@@ -155,6 +158,14 @@ int main(int argc, char **argv) {
       return 1;
     }
     log_line("PROBE OK! MTK chip ready for bring-up.");
+    return 0;
+  }
+
+  if (reset_only) {
+    if (!dev.hard_reset(err)) {
+      log_line("RESET FAILED: " + err);
+      return 1;
+    }
     return 0;
   }
 

@@ -852,6 +852,20 @@ bool MtkDevice::mac_init(std::string &error) {
   return true;
 }
 
+bool MtkDevice::hard_reset(std::string &error) {
+  if (!probe(error)) return false;
+  log("issuing CBTOP RGU whole-path Wi-Fi subsystem reset...");
+  uint32_t v = l1_rr(MT_CBTOP_RGU_WF_SUBSYS_RST);
+  l1_wr(MT_CBTOP_RGU_WF_SUBSYS_RST, v | MT_CBTOP_RGU_WF_SUBSYS_RST_WF_WHOLE_PATH);
+  plat::sleep_ms(20);
+  l1_wr(MT_CBTOP_RGU_WF_SUBSYS_RST, v & ~MT_CBTOP_RGU_WF_SUBSYS_RST_WF_WHOLE_PATH);
+  plat::sleep_ms(50);
+  (void)wfsys_reset(error);
+  wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_SET_OWN);
+  log("hard reset complete.");
+  return true;
+}
+
 bool MtkDevice::open(const Options &options, std::string &error) {
   _verbose = options.verbose;
   if (!probe(error)) return false;

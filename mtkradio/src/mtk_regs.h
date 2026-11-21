@@ -125,6 +125,9 @@ constexpr uint32_t MT_WFSYS_SW_RST_B = 0x18000140;
 constexpr uint32_t WFSYS_SW_RST_B = bit(0);
 constexpr uint32_t WFSYS_SW_INIT_DONE = bit(4);
 
+constexpr uint32_t MT_CBTOP_RGU_WF_SUBSYS_RST = 0x70002600;
+constexpr uint32_t MT_CBTOP_RGU_WF_SUBSYS_RST_WF_WHOLE_PATH = bit(0);
+
 constexpr uint32_t MT_TOP_LPCR_HOST_BAND0 = 0x18060010;
 constexpr uint32_t MT_TOP_LPCR_HOST_FW_OWN = bit(0);
 constexpr uint32_t MT_TOP_LPCR_HOST_DRV_OWN = bit(1);
