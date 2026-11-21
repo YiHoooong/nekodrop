@@ -248,6 +248,10 @@ constexpr uint32_t MT_MDP_DCR0_RX_HDR_TRANS_EN = bit(19);
 constexpr uint32_t MT_MDP_DCR1 = 0x820cd004;
 constexpr uint32_t MT_MDP_DCR1_MAX_RX_LEN = genmask(15, 3);
 
+constexpr uint32_t MT_DMA_DCR0_BAND0 = 0x820e7000;
+constexpr uint32_t MT_DMA_DCR0_MAX_RX_LEN = genmask(15, 3);
+constexpr uint32_t MT_DMA_DCR0_RXD_G5_EN = bit(23);
+
 constexpr uint32_t MT_WF_RFCR_BAND0 = 0x820e5000;
 constexpr uint32_t MT_WF_RFCR_DROP_STBC_MULTI = bit(0);
 constexpr uint32_t MT_WF_RFCR_DROP_FCSFAIL = bit(1);
@@ -381,12 +385,16 @@ struct MtkHwTxp {
 #pragma pack(pop)
 static_assert(sizeof(MtkHwTxp) == 32, "MtkHwTxp must be 32 bytes");
 
-/* RXD bitfields (mt76_connac2_mac.h) */
+/* RXD bitfields (mt76_connac2_mac.h / mt76_connac.h enum rx_pkt_type) */
 constexpr uint32_t MT_RXD0_LENGTH = genmask(15, 0);
+constexpr uint32_t MT_RXD0_PKT_FLAG = genmask(19, 16);
 constexpr uint32_t MT_RXD0_PKT_TYPE = genmask(31, 27);
-constexpr uint32_t PKT_TYPE_NORMAL = 0x0;
-constexpr uint32_t PKT_TYPE_TXRX_NOTIFY = 0x1;
-constexpr uint32_t PKT_TYPE_RX_EVENT = 0x3;
+constexpr uint32_t PKT_TYPE_TXS = 0x0;
+constexpr uint32_t PKT_TYPE_TXRXV = 0x1;
+constexpr uint32_t PKT_TYPE_NORMAL = 0x2;
+constexpr uint32_t PKT_TYPE_TXRX_NOTIFY = 0x6;
+constexpr uint32_t PKT_TYPE_RX_EVENT = 0x7;
+constexpr uint32_t PKT_TYPE_NORMAL_MCU = 0x8;
 
 constexpr uint32_t MT_RXD1_NORMAL_GROUP_1 = bit(11);
 constexpr uint32_t MT_RXD1_NORMAL_GROUP_2 = bit(12);
@@ -432,7 +440,16 @@ constexpr uint8_t MCU_CMD_RESTART_DL_REQ = 0xef;
 /* Extended MCU Command IDs (cid = 0xed, ext_cid = below) */
 constexpr uint8_t MCU_EXT_CMD_CHANNEL_SWITCH = 0x08;
 constexpr uint8_t MCU_EXT_CMD_EFUSE_BUFFER_MODE = 0x21;
+constexpr uint8_t MCU_EXT_CMD_MAC_INIT_CTRL = 0x46;
 constexpr uint8_t MCU_EXT_CMD_SET_RX_PATH = 0x4e;
+
+/* CE MCU Command IDs (cid = below, ext_cid = 0, set_query = MCU_Q_SET) */
+constexpr uint8_t MCU_CE_CMD_SET_RX_FILTER = 0x0a;
+constexpr uint8_t MCU_CE_CMD_SET_CHAN_DOMAIN = 0x0f;
+constexpr uint32_t MT7921_FILTER_FCSFAIL = bit(2);
+constexpr uint32_t MT7921_FILTER_CONTROL = bit(5);
+constexpr uint32_t MT7921_FILTER_OTHER_BSS = bit(6);
+constexpr uint32_t MT7921_FILTER_ENABLE = bit(31);
 
 /* Unified MCU Command IDs */
 constexpr uint16_t MCU_UNI_CMD_DEV_INFO_UPDATE = 0x01;

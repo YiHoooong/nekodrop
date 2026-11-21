@@ -183,6 +183,18 @@ int main(int argc, char **argv) {
 
   if (boot_test) {
     log_line("boot-test: sniffing ch " + std::to_string(channel) + " for 10 seconds...");
+    const uint8_t test_awdl_frame[36] = {
+        0xd0, 0x00, 0x00, 0x00,                         /* Action (No-Ack) */
+        0x00, 0x25, 0x00, 0xff, 0x94, 0x73,             /* DA: AWDL multicast */
+        0x02, 0x79, 0x22, 0xaa, 0xbb, 0xcc,             /* SA: our local MAC */
+        0x00, 0x25, 0x00, 0xff, 0x94, 0x73,             /* BSSID: AWDL BSSID */
+        0x10, 0x00,                                     /* SeqCtl = 1 */
+        0x7f, 0x00, 0x17, 0xf2, 0x08, 0x00, 0x00, 0x00, /* Apple AWDL OUI header */
+        0x00, 0x00, 0x00, 0x00};
+    const bool tx_ok = dev.transmit(test_awdl_frame, sizeof(test_awdl_frame), 6);
+    if (dev_opts.verbose) {
+      log_line(std::string("test TX injection: ") + (tx_ok ? "queued OK" : "FAILED"));
+    }
     uint64_t rx_total = 0, rx_awdl = 0;
     const uint64_t end_ms = GetTickCount64() + 10000;
     while (!stopping() && GetTickCount64() < end_ms) {
@@ -194,6 +206,7 @@ int main(int argc, char **argv) {
     }
     log_line("boot-test done: total_80211=" + std::to_string(rx_total) +
              " awdl_frames=" + std::to_string(rx_awdl));
+    dev.close();
     return 0;
   }
 

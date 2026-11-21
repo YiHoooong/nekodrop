@@ -382,10 +382,6 @@ bool MtkDevice::dma_enable(std::string &error) {
           MT_WFDMA0_GLO_CFG_RX_WB_DDONE | MT_WFDMA0_GLO_CFG_CSR_DISP_BASE_PTR_CHAIN_EN |
           MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2);
 
-  /* Bypass DMASHDL AFTER WFDMA/DMASHDL reset so TX rings are not gated by zero quota. */
-  clear(MT_WFDMA0_GLO_CFG_EXT0, MT_WFDMA0_GLO_CFG_EXT0_CSR_TX_DMASHDL_EN);
-  set(MT_DMASHDL_SW_CONTROL, MT_DMASHDL_DMASHDL_BYPASS);
-
   set(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
   set(MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT);
 
@@ -394,10 +390,10 @@ bool MtkDevice::dma_enable(std::string &error) {
   wr(_rx_mcu_wa.reg_base + 0x8, _rx_mcu_wa.count - 1);
   wr(_rx_data.reg_base + 0x8, _rx_data.count - 1);
 
-  /* Keep host interrupts disabled (polling mode), clear any stale status. */
-  wr(MT_WFDMA0_HOST_INT_ENA, 0);
-  wr(MT_PCIE_MAC_INT_ENABLE, 0);
+  /* Enable WFDMA0 & PCIE MAC interrupt status masks (matches mt792x_dma_enable). */
   wr(MT_WFDMA0_HOST_INT_STA, ~0u);
+  wr(MT_WFDMA0_HOST_INT_ENA, 0x2847fff5u);
+  wr(MT_PCIE_MAC_INT_ENABLE, 0xffu);
 
   _dma_running = true;
   (void)error;
@@ -443,9 +439,10 @@ bool MtkDevice::dma_init(std::string &error) {
 }
 
 void MtkDevice::tx_ring_reclaim(Ring &r) {
-  MtkDesc *d = r.descs();
+  auto *d = r.descs();
   while (r.tail != r.head) {
-    if (!(d[r.tail].ctrl & MT_DMA_CTL_DMA_DONE)) break;
+    const uint32_t ctrl = *static_cast<const volatile uint32_t *>(&d[r.tail].ctrl);
+    if (!(ctrl & MT_DMA_CTL_DMA_DONE)) break;
     r.tail = (r.tail + 1) % r.count;
   }
 }
@@ -472,17 +469,20 @@ bool MtkDevice::tx_ring_push(Ring &r, const void *data, size_t len, bool wait_do
 
   if (wait_done) {
     const uint64_t deadline = now_ms() + 1000;
-    while (!(d[idx].ctrl & MT_DMA_CTL_DMA_DONE)) {
+    while (!(*static_cast<const volatile uint32_t *>(&d[idx].ctrl) & MT_DMA_CTL_DMA_DONE)) {
       if (now_ms() >= deadline) {
         log("tx_ring_push timeout ring=" + hex32(r.reg_base) +
             " base=" + hex32(rr(r.reg_base + 0x0)) +
             " cnt=" + std::to_string(rr(r.reg_base + 0x4)) +
             " cidx=" + std::to_string(rr(r.reg_base + 0x8)) +
             " didx=" + std::to_string(rr(r.reg_base + 0xc)) +
+            " ext17=" + hex32(rr(MT_WFDMA0_TX_RING17_EXT_CTRL)) +
             " ctrl=" + hex32(d[idx].ctrl) +
             " glo=" + hex32(rr(MT_WFDMA0_GLO_CFG)) +
+            " ext0=" + hex32(rr(MT_WFDMA0_GLO_CFG_EXT0)) +
             " int_sta=" + hex32(rr(MT_WFDMA0_HOST_INT_STA)) +
             " dmashdl=" + hex32(rr(MT_DMASHDL_SW_CONTROL)) +
+            " hif_misc=" + hex32(rr(MT_WFDMA_EXT_CSR_HIF_MISC)) +
             " pcie_sta=" + hex32(_proxy.read32(0x11004)) +
             " pcie_devsta=" + hex32(_proxy.read32(0x11088)));
         return false;
@@ -497,7 +497,7 @@ bool MtkDevice::tx_ring_push(Ring &r, const void *data, size_t len, bool wait_do
 bool MtkDevice::rx_ring_pop(Ring &r, std::vector<uint8_t> &out) {
   MtkDesc *d = r.descs();
   const uint32_t idx = r.tail;
-  const uint32_t ctrl = d[idx].ctrl;
+  const uint32_t ctrl = *static_cast<const volatile uint32_t *>(&d[idx].ctrl);
   if (!(ctrl & MT_DMA_CTL_DMA_DONE)) return false;
 
   plat::mem_barrier();
@@ -825,6 +825,9 @@ bool MtkDevice::load_ram(const std::string &path, std::string &error) {
 }
 
 bool MtkDevice::load_firmware(const std::string &fw_dir, std::string &error) {
+  /* Matches mt7921e_mcu_init(): write MT_TOP_LPCR_HOST_DRV_OWN (2) after wfsys_reset + dma_init. */
+  wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
+  plat::sleep_ms(20);
   wr(MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
   set(MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS);
 
@@ -890,10 +893,72 @@ bool MtkDevice::mac_init(std::string &error) {
     return false;
   }
 
+  /* Enable Band 0 MAC engine (mt76_connac_mcu_set_mac_enable). */
+  struct {
+    uint8_t enable;
+    uint8_t band;
+    uint8_t rsv[2];
+  } mac_req{1, 0, {0, 0}};
+  if (!mcu_send(MCU_CMD_EXT_CID, MCU_EXT_CMD_MAC_INIT_CTRL, MCU_Q_SET, &mac_req, sizeof(mac_req),
+                true)) {
+    error = "MCU MAC_INIT_CTRL failed";
+    return false;
+  }
+
+  /* Populate regulatory channel domain in firmware (mt76_connac_mcu_set_channel_domain). */
+  {
+    static constexpr uint8_t k2gChans[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+    static constexpr uint8_t k5gChans[] = {36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108,
+                                           112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153,
+                                           157, 161, 165};
+#pragma pack(push, 1)
+    struct ChanDomainHdr {
+      uint8_t alpha2[4];
+      uint8_t bw_2g;
+      uint8_t bw_5g;
+      uint8_t bw_6g;
+      uint8_t pad;
+      uint8_t n_2ch;
+      uint8_t n_5ch;
+      uint8_t n_6ch;
+      uint8_t pad2;
+    };
+    struct ChanEntry {
+      uint16_t hw_value;
+      uint16_t pad;
+      uint32_t flags;
+    };
+#pragma pack(pop)
+    std::vector<uint8_t> dom(sizeof(ChanDomainHdr) +
+                             (sizeof(k2gChans) + sizeof(k5gChans)) * sizeof(ChanEntry),
+                             0);
+    auto *hdr = reinterpret_cast<ChanDomainHdr *>(dom.data());
+    hdr->alpha2[0] = 'U';
+    hdr->alpha2[1] = 'S';
+    hdr->bw_2g = 0; /* BW_20_40M */
+    hdr->bw_5g = 3; /* BW_20_40_80_160M */
+    hdr->bw_6g = 3;
+    hdr->n_2ch = static_cast<uint8_t>(sizeof(k2gChans));
+    hdr->n_5ch = static_cast<uint8_t>(sizeof(k5gChans));
+    hdr->n_6ch = 0;
+    auto *entries = reinterpret_cast<ChanEntry *>(dom.data() + sizeof(ChanDomainHdr));
+    size_t idx = 0;
+    for (uint8_t c : k2gChans) {
+      entries[idx++] = ChanEntry{c, 0, 0};
+    }
+    for (uint8_t c : k5gChans) {
+      entries[idx++] = ChanEntry{c, 0, 0};
+    }
+    (void)mcu_send(MCU_CE_CMD_SET_CHAN_DOMAIN, 0, MCU_Q_SET, dom.data(), dom.size(), false);
+  }
+
   rmw(MT_MDP_DCR1, MT_MDP_DCR1_MAX_RX_LEN, field_prep(MT_MDP_DCR1_MAX_RX_LEN, 1536));
-  set(MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN);
-  /* Explicitly disable Ethernet header translation so we receive raw 802.11 frames. */
-  clear(MT_MDP_DCR0, MT_MDP_DCR0_RX_HDR_TRANS_EN);
+  /* Explicitly disable hardware de-AMSDU and Ethernet header translation for raw 802.11 frames. */
+  clear(MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN | MT_MDP_DCR0_RX_HDR_TRANS_EN);
+
+  /* Band 0 WF_DMA RX config (mt792x_mac_init_band). */
+  rmw(MT_DMA_DCR0_BAND0, MT_DMA_DCR0_MAX_RX_LEN, field_prep(MT_DMA_DCR0_MAX_RX_LEN, 1536));
+  clear(MT_DMA_DCR0_BAND0, MT_DMA_DCR0_RXD_G5_EN);
 
   clear(MT_ARB_SCR_BAND0, MT_ARB_SCR_TX_DISABLE | MT_ARB_SCR_RX_DISABLE);
 
@@ -1053,10 +1118,36 @@ bool MtkDevice::set_channel(uint8_t channel, unsigned width_mhz) {
   if (channel <= 14) width_mhz = 20;
   if (!mcu_set_chan_cmd(MCU_EXT_CMD_SET_RX_PATH, channel, width_mhz)) return false;
   if (!mcu_set_chan_cmd(MCU_EXT_CMD_CHANNEL_SWITCH, channel, width_mhz)) return false;
+
+  /* Configure RX filter via MCU so firmware allows frames from other BSSes (promiscuous/monitor). */
+#pragma pack(push, 1)
+  struct {
+    uint8_t rsv[4];
+    uint8_t mode;
+    uint8_t rsv2[3];
+    uint32_t fif;
+    uint32_t bit_map;
+    uint8_t bit_op;
+    uint8_t pad[51];
+  } rxfilter_req{};
+#pragma pack(pop)
+  rxfilter_req.mode = 1;
+  rxfilter_req.fif = MT7921_FILTER_ENABLE | MT7921_FILTER_OTHER_BSS;
+  (void)mcu_send(MCU_CE_CMD_SET_RX_FILTER, 0, MCU_Q_SET, &rxfilter_req, sizeof(rxfilter_req), false);
+  /* Also clear DROP_OTHER_BEACON / DROP_OTHER_UC / DROP_OTHER_BSS directly in RFCR. */
+  const uint32_t rfcr = MT_WF_RFCR_DROP_FCSFAIL | MT_WF_RFCR_DROP_VERSION |
+                        MT_WF_RFCR_DROP_CTS | MT_WF_RFCR_DROP_RTS |
+                        MT_WF_RFCR_DROP_CTL_RSV | MT_WF_RFCR_DROP_NDPA |
+                        MT_WF_RFCR_DROP_UNWANTED_CTL;
+  wr(MT_WF_RFCR_BAND0, rfcr);
+
   _channel = channel;
   _width_mhz = width_mhz;
   if (_verbose) {
-    log("tuned to ch " + std::to_string(channel) + " (" + std::to_string(width_mhz) + " MHz)");
+    log("tuned to ch " + std::to_string(channel) + " (" + std::to_string(width_mhz) +
+        " MHz) RFCR=" + hex32(rr(MT_WF_RFCR_BAND0)) +
+        " DCR0=" + hex32(rr(MT_DMA_DCR0_BAND0)) +
+        " ARB=" + hex32(rr(MT_ARB_SCR_BAND0)));
   }
   return true;
 }
@@ -1088,9 +1179,10 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, unsigned rate_mbps) {
   auto *txwi = reinterpret_cast<uint32_t *>(_tx_data.txwi[idx].va);
   std::memset(txwi, 0, MT_TXD_SIZE + sizeof(MtkHwTxp));
 
+  const uint32_t q_idx = (fc_type == 0) ? MT_LMAC_ALTX0 : MT_LMAC_AC00;
   txwi[0] = field_prep(MT_TXD0_TX_BYTES, static_cast<uint32_t>(len + MT_TXD_SIZE)) |
             field_prep(MT_TXD0_PKT_FMT, MT_TX_TYPE_CT) |
-            field_prep(MT_TXD0_Q_IDX, MT_LMAC_AC00);
+            field_prep(MT_TXD0_Q_IDX, q_idx);
   txwi[1] = MT_TXD1_LONG_FORMAT |
             field_prep(MT_TXD1_WLAN_IDX, 0) |
             field_prep(MT_TXD1_OWN_MAC, 0) |
@@ -1137,8 +1229,12 @@ bool MtkDevice::parse_rx_packet(const uint8_t *buf, size_t len, RxFrame &out) {
   const uint32_t rxd2 = rxd[2];
   const uint32_t rxd3 = rxd[3];
 
-  const uint32_t pkt_type = field_get(MT_RXD0_PKT_TYPE, rxd0);
-  if (pkt_type != PKT_TYPE_NORMAL) return false;
+  uint32_t pkt_type = field_get(MT_RXD0_PKT_TYPE, rxd0);
+  const uint32_t pkt_flag = field_get(MT_RXD0_PKT_FLAG, rxd0);
+  if (pkt_type == PKT_TYPE_RX_EVENT && pkt_flag == 0x1) {
+    pkt_type = PKT_TYPE_NORMAL_MCU;
+  }
+  if (pkt_type != PKT_TYPE_NORMAL && pkt_type != PKT_TYPE_NORMAL_MCU) return false;
   if (rxd1 & MT_RXD1_NORMAL_FCS_ERR) return false;
   if (rxd2 & (MT_RXD2_NORMAL_AMSDU_ERR | MT_RXD2_NORMAL_MAX_LEN_ERROR | MT_RXD2_NORMAL_HDR_TRANS))
     return false;
@@ -1181,26 +1277,40 @@ bool MtkDevice::parse_rx_packet(const uint8_t *buf, size_t len, RxFrame &out) {
 size_t MtkDevice::poll(const RxHandler &on_rx) {
   if (!_dma_running) return 0;
 
-  /* Drain async MCU events / TX-free rings so they never stall. */
+  /* Drain async MCU events on ring 0 and reclaim completed TX descriptors. */
   std::vector<uint8_t> pkt;
   while (rx_ring_pop(_rx_mcu, pkt)) {}
-  while (rx_ring_pop(_rx_mcu_wa, pkt)) {}
   tx_ring_reclaim(_tx_data);
 
   size_t count = 0;
-  for (int budget = 0; budget < 64; budget++) {
-    if (!rx_ring_pop(_rx_data, pkt)) break;
-    RxFrame f;
-    if (parse_rx_packet(pkt.data(), pkt.size(), f)) {
-      if (on_rx) on_rx(f);
-      count++;
+  auto drain_rx = [&](Ring &ring) {
+    for (int budget = 0; budget < 64; budget++) {
+      if (!rx_ring_pop(ring, pkt)) break;
+      RxFrame f;
+      if (parse_rx_packet(pkt.data(), pkt.size(), f)) {
+        if (on_rx) on_rx(f);
+        count++;
+      }
     }
-  }
+  };
+  /* MT7921/MT7922 delivers 802.11 frames on both RX ring 2 (data) and ring 4 (MCU/mgmt). */
+  drain_rx(_rx_data);
+  drain_rx(_rx_mcu_wa);
   return count;
 }
 
 void MtkDevice::close() {
   if (_dma_running && _proxy.is_open()) {
+    if (_verbose) {
+      log("close stats: tx_data cidx=" + std::to_string(rr(_tx_data.reg_base + 0x8)) +
+          " didx=" + std::to_string(rr(_tx_data.reg_base + 0xc)) +
+          " rx_data cidx=" + std::to_string(rr(_rx_data.reg_base + 0x8)) +
+          " didx=" + std::to_string(rr(_rx_data.reg_base + 0xc)) +
+          " rx_mcu didx=" + std::to_string(rr(_rx_mcu.reg_base + 0xc)) +
+          " rx_wa didx=" + std::to_string(rr(_rx_mcu_wa.reg_base + 0xc)) +
+          " RFCR=" + hex32(rr(MT_WF_RFCR_BAND0)) +
+          " MDP_DCR0=" + hex32(rr(MT_MDP_DCR0)));
+    }
     std::string err;
     dma_disable(false, err);
     (void)wfsys_reset(err);
