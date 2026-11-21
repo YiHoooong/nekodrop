@@ -1,0 +1,1111 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+#include "mtk_dev.h"
+#include "mtk_platform.h"
+
+namespace mtk {
+
+namespace {
+
+uint64_t now_ms() { return plat::now_ms(); }
+
+bool read_file_bytes(const std::string &path, std::vector<uint8_t> &out, std::string &error) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) {
+    error = "cannot open firmware file: " + path;
+    return false;
+  }
+  const auto sz = f.tellg();
+  if (sz <= 0) {
+    error = "empty firmware file: " + path;
+    return false;
+  }
+  out.resize(static_cast<size_t>(sz));
+  f.seekg(0);
+  if (!f.read(reinterpret_cast<char *>(out.data()), sz)) {
+    error = "failed reading firmware file: " + path;
+    return false;
+  }
+  return true;
+}
+
+std::string hex32(uint32_t v) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0x%08x", v);
+  return buf;
+}
+
+/* Compute center channel for 40/80 MHz 5 GHz channels (standard 802.11 blocks). */
+uint8_t center_channel_for(uint8_t ch, unsigned width_mhz) {
+  if (width_mhz <= 20 || ch <= 14) return ch;
+  if (width_mhz == 40) {
+    if (ch == 36 || ch == 40) return 38;
+    if (ch == 44 || ch == 48) return 46;
+    if (ch == 132 || ch == 136) return 134;
+    if (ch == 149 || ch == 153) return 151;
+    if (ch == 157 || ch == 161) return 159;
+    return ch;
+  }
+  /* 80 MHz */
+  if (ch >= 36 && ch <= 48) return 42;
+  if (ch >= 52 && ch <= 64) return 58;
+  if (ch >= 100 && ch <= 112) return 106;
+  if (ch >= 116 && ch <= 128) return 122;
+  if (ch >= 132 && ch <= 144) return 138;
+  if (ch >= 149 && ch <= 161) return 155;
+  return ch;
+}
+
+/* Map OFDM Mbps to MT76 Connac2 OFDM rate index (mt76_connac_mac.c). */
+uint16_t ofdm_rate_val(unsigned mbps) {
+  uint8_t idx = 0x0b; /* 6 Mbps */
+  switch (mbps) {
+    case 6: idx = 0x0b; break;
+    case 9: idx = 0x0f; break;
+    case 12: idx = 0x0a; break;
+    case 18: idx = 0x0e; break;
+    case 24: idx = 0x09; break;
+    case 36: idx = 0x0d; break;
+    case 48: idx = 0x08; break;
+    case 54: idx = 0x0c; break;
+    default: idx = 0x0b; break;
+  }
+  return static_cast<uint16_t>(field_prep(MT_TX_RATE_MODE, MT_PHY_TYPE_OFDM) |
+                               field_prep(MT_TX_RATE_IDX, idx));
+}
+
+size_t ieee80211_hdrlen(uint16_t fc) {
+  const uint16_t ftype = fc & 0x000cu;
+  const uint16_t stype = fc & 0x00f0u;
+  if (ftype == 0x0008u) { /* Data */
+    size_t len = 24;
+    if ((fc & 0x0300u) == 0x0300u) len += 6; /* ToDS & FromDS */
+    if (stype & 0x0080u) len += 2;           /* QoS */
+    if (fc & 0x8000u) len += 4;              /* Order / HT Control */
+    return len;
+  }
+  if (ftype == 0x0000u) { /* Mgmt */
+    size_t len = 24;
+    if (fc & 0x8000u) len += 4;
+    return len;
+  }
+  return 16; /* Control */
+}
+
+} // namespace
+
+MtkDevice::~MtkDevice() { close(); }
+
+void MtkDevice::log(const std::string &msg) {
+  if (_log) _log(msg);
+}
+
+/* --------------------------------------------------------------------------
+ * Register Address Translation & Access
+ * -------------------------------------------------------------------------- */
+uint32_t MtkDevice::remap_l1(uint32_t addr) {
+  const uint32_t offset = addr & MT_HIF_REMAP_L1_OFFSET;
+  const uint32_t base = (addr >> 16) & 0xffffu;
+  if (_l1_base != base) {
+    uint32_t cur = _proxy.read32(MT_HIF_REMAP_L1);
+    cur = (cur & ~MT_HIF_REMAP_L1_MASK) | field_prep(MT_HIF_REMAP_L1_MASK, base);
+    _proxy.write32(MT_HIF_REMAP_L1, cur);
+    (void)_proxy.read32(MT_HIF_REMAP_L1); /* flush posted write */
+    _l1_base = base;
+  }
+  return MT_HIF_REMAP_BASE_L1 + offset;
+}
+
+uint32_t MtkDevice::translate_addr(uint32_t addr) {
+  if (addr < 0x100000u) return addr;
+  for (const auto &e : kFixedRegMap) {
+    if (addr >= e.phys && (addr - e.phys) < e.size) {
+      return e.maps + (addr - e.phys);
+    }
+  }
+  if ((addr >= 0x18000000u && addr < 0x18c00000u) ||
+      (addr >= 0x70000000u && addr < 0x78000000u) ||
+      (addr >= 0x7c000000u && addr < 0x7c400000u)) {
+    return remap_l1(addr);
+  }
+  log("WARNING: unmapped register address " + hex32(addr));
+  return 0;
+}
+
+uint32_t MtkDevice::rr(uint32_t addr) {
+  return _proxy.read32(translate_addr(addr));
+}
+
+void MtkDevice::wr(uint32_t addr, uint32_t val) {
+  _proxy.write32(translate_addr(addr), val);
+}
+
+void MtkDevice::rmw(uint32_t addr, uint32_t mask, uint32_t val) {
+  const uint32_t off = translate_addr(addr);
+  uint32_t cur = _proxy.read32(off);
+  cur = (cur & ~mask) | val;
+  _proxy.write32(off, cur);
+}
+
+uint32_t MtkDevice::l1_rr(uint32_t addr) {
+  return _proxy.read32(remap_l1(addr));
+}
+
+void MtkDevice::l1_wr(uint32_t addr, uint32_t val) {
+  _proxy.write32(remap_l1(addr), val);
+}
+
+bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned timeout_ms) {
+  const uint64_t deadline = now_ms() + timeout_ms;
+  for (;;) {
+    const uint32_t v = rr(addr);
+    if ((v & mask) == want) return true;
+    if (now_ms() >= deadline) return false;
+    plat::sleep_ms(1);
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Probe & Power Management
+ * -------------------------------------------------------------------------- */
+bool MtkDevice::driver_own(std::string &error) {
+  const uint32_t reg = remap_l1(MT_TOP_LPCR_HOST_BAND0);
+  _proxy.write32(reg, MT_TOP_LPCR_HOST_DRV_OWN);
+  const uint64_t deadline = now_ms() + 500;
+  for (;;) {
+    const uint32_t v = _proxy.read32(reg);
+    if ((v & MT_TOP_LPCR_HOST_FW_OWN) == 0) return true;
+    if (now_ms() >= deadline) {
+      error = "timeout waiting for driver own (LPCR=" + hex32(v) + ")";
+      return false;
+    }
+    plat::sleep_ms(1);
+  }
+}
+
+bool MtkDevice::wfsys_reset(std::string &error) {
+  clear(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+  plat::sleep_ms(50);
+  set(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B);
+  if (!poll_reg(MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 500)) {
+    error = "timeout waiting for WFSYS_SW_INIT_DONE";
+    return false;
+  }
+  return true;
+}
+
+bool MtkDevice::probe(std::string &error) {
+  if (!_proxy.is_open()) {
+    if (!_proxy.open(error)) return false;
+  }
+
+  log("regproxy opened: PCI " + hex32((_proxy.vendor() << 16) | _proxy.device()) +
+      " BAR0=" + hex32(_proxy.bar_len()));
+
+  if (_proxy.vendor() != PCI_VENDOR_MEDIATEK && _proxy.vendor() != 0x0b48) {
+    error = "bound card is not MediaTek (vendor=" + hex32(_proxy.vendor()) + ")";
+    return false;
+  }
+  if (_proxy.bar_len() < 0x100000u) {
+    error = "BAR0 too small for MT7921/MT7922 (" + hex32(_proxy.bar_len()) + ", need >= 1 MiB)";
+    return false;
+  }
+
+  /* Take driver ownership before reading chip ID registers. */
+  if (!driver_own(error)) return false;
+
+  _chip_id = l1_rr(MT_HW_CHIPID) & 0xffffu;
+  _hw_rev = l1_rr(MT_HW_REV) & 0xffu;
+  log("MTK chip_id=" + hex32(_chip_id) + " hw_rev=" + hex32(_hw_rev));
+
+  if (_chip_id != 0x7922 && _chip_id != 0x7961 && _chip_id != 0x7920) {
+    error = "unexpected MediaTek chip_id " + hex32(_chip_id);
+    return false;
+  }
+  return true;
+}
+
+/* --------------------------------------------------------------------------
+ * WFDMA Ring Setup & Polling
+ * -------------------------------------------------------------------------- */
+bool MtkDevice::dma_disable(bool force, std::string &error) {
+  clear(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN |
+                               MT_WFDMA0_GLO_CFG_OMIT_TX_INFO | MT_WFDMA0_GLO_CFG_OMIT_RX_INFO |
+                               MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2);
+  if (!poll_reg(MT_WFDMA0_GLO_CFG,
+                MT_WFDMA0_GLO_CFG_TX_DMA_BUSY | MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 0, 500)) {
+    error = "WFDMA failed to go idle";
+    return false;
+  }
+
+  /* Disable interrupts (we poll in user mode). */
+  wr(MT_WFDMA0_HOST_INT_ENA, 0);
+  wr(MT_PCIE_MAC_INT_ENABLE, 0);
+
+  if (force) {
+    clear(MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST | MT_WFDMA0_RST_LOGIC_RST);
+    set(MT_WFDMA0_RST, MT_WFDMA0_RST_DMASHDL_ALL_RST | MT_WFDMA0_RST_LOGIC_RST);
+  }
+  _dma_running = false;
+  return true;
+}
+
+bool MtkDevice::alloc_tx_ring(Ring &r, uint32_t reg_base, uint32_t count, bool with_txwi,
+                              std::string &error) {
+  r.reg_base = reg_base;
+  r.count = count;
+  r.head = 0;
+  r.tail = 0;
+  r.desc_buf = _dma.alloc(count * sizeof(MtkDesc), 256);
+  if (!r.desc_buf) {
+    error = "failed to allocate 32-bit DMA descriptors for TX ring";
+    return false;
+  }
+  r.bufs.resize(count);
+  if (with_txwi) r.txwi.resize(count);
+  MtkDesc *d = r.descs();
+  for (uint32_t i = 0; i < count; i++) {
+    r.bufs[i] = _dma.alloc_page();
+    if (!r.bufs[i]) {
+      error = "failed to allocate 32-bit DMA TX payload page";
+      return false;
+    }
+    if (with_txwi) {
+      r.txwi[i] = _dma.alloc(MT_TXD_SIZE + sizeof(MtkHwTxp), 64);
+      if (!r.txwi[i]) {
+        error = "failed to allocate 32-bit DMA TXWI buffer";
+        return false;
+      }
+    }
+    d[i].buf0 = 0;
+    d[i].ctrl = MT_DMA_CTL_DMA_DONE;
+    d[i].buf1 = 0;
+    d[i].info = 0;
+  }
+  program_ring(r, false);
+  return true;
+}
+
+bool MtkDevice::alloc_rx_ring(Ring &r, uint32_t reg_base, uint32_t count, std::string &error) {
+  r.reg_base = reg_base;
+  r.count = count;
+  r.head = 0;
+  r.tail = 0;
+  r.desc_buf = _dma.alloc(count * sizeof(MtkDesc), 256);
+  if (!r.desc_buf) {
+    error = "failed to allocate 32-bit DMA descriptors for RX ring";
+    return false;
+  }
+  r.bufs.resize(count);
+  MtkDesc *d = r.descs();
+  for (uint32_t i = 0; i < count; i++) {
+    r.bufs[i] = _dma.alloc_page();
+    if (!r.bufs[i]) {
+      error = "failed to allocate 32-bit DMA RX buffer page";
+      return false;
+    }
+    d[i].buf0 = r.bufs[i].pa;
+    d[i].ctrl = field_prep(MT_DMA_CTL_SD_LEN0, static_cast<uint32_t>(DmaPool32::kPageBytes));
+    d[i].buf1 = 0;
+    d[i].info = 0;
+  }
+  /* Arm all descriptors except one so cpu_idx = count - 1. */
+  r.head = count - 1;
+  program_ring(r, true);
+  return true;
+}
+
+void MtkDevice::program_ring(const Ring &r, bool is_rx) {
+  wr(r.reg_base + 0x0, r.desc_buf.pa);
+  wr(r.reg_base + 0x4, r.count);
+  wr(r.reg_base + 0x8, is_rx ? (r.count - 1) : 0);
+}
+
+bool MtkDevice::dma_enable(std::string &error) {
+  /* Prefetch settings for MT7921/MT7922 (mt792x_dma.c lines 265-279) */
+  wr(MT_WFDMA0_RX_RING0_EXT_CTRL, prefetch_val(0x000, 0x4));
+  wr(MT_WFDMA0_RX_RING2_EXT_CTRL, prefetch_val(0x040, 0x4));
+  wr(MT_WFDMA0_RX_RING3_EXT_CTRL, prefetch_val(0x080, 0x4));
+  wr(MT_WFDMA0_RX_RING4_EXT_CTRL, prefetch_val(0x0c0, 0x4));
+  wr(MT_WFDMA0_RX_RING5_EXT_CTRL, prefetch_val(0x100, 0x4));
+
+  wr(MT_WFDMA0_TX_RING0_EXT_CTRL, prefetch_val(0x140, 0x4));
+  wr(MT_WFDMA0_TX_RING1_EXT_CTRL, prefetch_val(0x180, 0x4));
+  wr(MT_WFDMA0_TX_RING2_EXT_CTRL, prefetch_val(0x1c0, 0x4));
+  wr(MT_WFDMA0_TX_RING3_EXT_CTRL, prefetch_val(0x200, 0x4));
+  wr(MT_WFDMA0_TX_RING4_EXT_CTRL, prefetch_val(0x240, 0x4));
+  wr(MT_WFDMA0_TX_RING5_EXT_CTRL, prefetch_val(0x280, 0x4));
+  wr(MT_WFDMA0_TX_RING6_EXT_CTRL, prefetch_val(0x2c0, 0x4));
+  wr(MT_WFDMA0_TX_RING16_EXT_CTRL, prefetch_val(0x340, 0x4));
+  wr(MT_WFDMA0_TX_RING17_EXT_CTRL, prefetch_val(0x380, 0x4));
+
+  wr(MT_WFDMA0_RST_DTX_PTR, ~0u);
+  wr(MT_WFDMA0_PRI_DLY_INT_CFG0, 0);
+
+  set(MT_WFDMA0_GLO_CFG,
+      MT_WFDMA0_GLO_CFG_TX_WB_DDONE | MT_WFDMA0_GLO_CFG_FIFO_LITTLE_ENDIAN |
+          MT_WFDMA0_GLO_CFG_CLK_GAT_DIS | MT_WFDMA0_GLO_CFG_OMIT_TX_INFO |
+          field_prep(MT_WFDMA0_GLO_CFG_DMA_SIZE, 3) | MT_WFDMA0_GLO_CFG_FIFO_DIS_CHECK |
+          MT_WFDMA0_GLO_CFG_RX_WB_DDONE | MT_WFDMA0_GLO_CFG_CSR_DISP_BASE_PTR_CHAIN_EN |
+          MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2);
+
+  set(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
+  set(MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT);
+
+  /* Keep host interrupts disabled (polling mode), clear any stale status. */
+  wr(MT_WFDMA0_HOST_INT_ENA, 0);
+  wr(MT_PCIE_MAC_INT_ENABLE, 0);
+  wr(MT_WFDMA0_HOST_INT_STA, ~0u);
+
+  _dma_running = true;
+  (void)error;
+  return true;
+}
+
+bool MtkDevice::dma_init(std::string &error) {
+  /* Need ~480 4 KiB pages (< 2 MiB) below 4 GiB. Request 1024 to ensure runs. */
+  if (!_dma.init(1024, 512, error)) return false;
+  log("32-bit DMA pool locked " + std::to_string(_dma.pages_locked()) + " pages (< 4 GiB)");
+
+  /* Register close-ops so RegProxy stops WFDMA even if this process crashes. */
+  const uint32_t glo_off = translate_addr(MT_WFDMA0_GLO_CFG);
+  const uint32_t int_off = translate_addr(MT_WFDMA0_HOST_INT_ENA);
+  std::vector<RegOp> close_ops = {
+      {int_off, 0, 1}, /* write 0 to HOST_INT_ENA */
+      {glo_off, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN, 3}, /* clear TX/RX EN */
+  };
+  _proxy.set_close_ops(close_ops);
+
+  if (!dma_disable(true, error)) return false;
+
+  if (!alloc_tx_ring(_tx_data, MT_TX_RING_BASE + MT7921_TXQ_BAND0 * MT_RING_STRIDE, 128, true,
+                     error))
+    return false;
+  wr(MT_WFDMA0_TX_RING0_EXT_CTRL, 0x4);
+
+  if (!alloc_tx_ring(_tx_mcu, MT_TX_RING_BASE + MT7921_TXQ_MCU_WM * MT_RING_STRIDE, 64, false,
+                     error))
+    return false;
+  if (!alloc_tx_ring(_tx_fwdl, MT_TX_RING_BASE + MT7921_TXQ_FWDL * MT_RING_STRIDE, 64, false,
+                     error))
+    return false;
+
+  if (!alloc_rx_ring(_rx_mcu, MT_RX_EVENT_RING_BASE, 16, error)) return false;
+  if (!alloc_rx_ring(_rx_mcu_wa, MT_RX_MCU_WA_RING_BASE, 64, error)) return false;
+  if (!alloc_rx_ring(_rx_data, MT_RX_DATA_RING_BASE, 128, error)) return false;
+
+  _dma.trim();
+  log("WFDMA rings allocated (" + std::to_string(_dma.pages_used()) + " pages used)");
+
+  return dma_enable(error);
+}
+
+void MtkDevice::tx_ring_reclaim(Ring &r) {
+  MtkDesc *d = r.descs();
+  while (r.tail != r.head) {
+    if (!(d[r.tail].ctrl & MT_DMA_CTL_DMA_DONE)) break;
+    r.tail = (r.tail + 1) % r.count;
+  }
+}
+
+bool MtkDevice::tx_ring_push(Ring &r, const void *data, size_t len, bool wait_done) {
+  if (len == 0 || len > DmaPool32::kPageBytes) return false;
+  tx_ring_reclaim(r);
+  const uint32_t next = (r.head + 1) % r.count;
+  if (next == r.tail) return false;
+
+  const uint32_t idx = r.head;
+  std::memcpy(r.bufs[idx].va, data, len);
+
+  MtkDesc *d = r.descs();
+  d[idx].buf0 = r.bufs[idx].pa;
+  d[idx].buf1 = 0;
+  d[idx].info = 0;
+  plat::mem_barrier();
+  d[idx].ctrl = field_prep(MT_DMA_CTL_SD_LEN0, static_cast<uint32_t>(len)) | MT_DMA_CTL_LAST_SEC0;
+  plat::mem_barrier();
+
+  r.head = next;
+  wr(r.reg_base + 0x8, r.head);
+
+  if (wait_done) {
+    const uint64_t deadline = now_ms() + 1000;
+    while (!(d[idx].ctrl & MT_DMA_CTL_DMA_DONE)) {
+      if (now_ms() >= deadline) return false;
+      plat::sleep_ms(0);
+    }
+    tx_ring_reclaim(r);
+  }
+  return true;
+}
+
+bool MtkDevice::rx_ring_pop(Ring &r, std::vector<uint8_t> &out) {
+  MtkDesc *d = r.descs();
+  const uint32_t idx = r.tail;
+  const uint32_t ctrl = d[idx].ctrl;
+  if (!(ctrl & MT_DMA_CTL_DMA_DONE)) return false;
+
+  plat::mem_barrier();
+  const uint32_t len = field_get(MT_DMA_CTL_SD_LEN0, ctrl);
+  if (len > 0 && len <= DmaPool32::kPageBytes) {
+    out.assign(r.bufs[idx].va, r.bufs[idx].va + len);
+  } else {
+    out.clear();
+  }
+
+  /* Re-arm descriptor and advance cpu_idx. */
+  d[idx].buf0 = r.bufs[idx].pa;
+  d[idx].buf1 = 0;
+  d[idx].info = 0;
+  plat::mem_barrier();
+  d[idx].ctrl = field_prep(MT_DMA_CTL_SD_LEN0, static_cast<uint32_t>(DmaPool32::kPageBytes));
+  plat::mem_barrier();
+
+  r.head = idx;
+  r.tail = (r.tail + 1) % r.count;
+  wr(r.reg_base + 0x8, r.head);
+  return !out.empty();
+}
+
+/* --------------------------------------------------------------------------
+ * Connac2 MCU Messaging
+ * -------------------------------------------------------------------------- */
+bool MtkDevice::mcu_wait_response(uint8_t seq, std::vector<uint8_t> &out, unsigned timeout_ms) {
+  const uint64_t deadline = now_ms() + timeout_ms;
+  std::vector<uint8_t> pkt;
+  for (;;) {
+    /* MCU responses arrive on RX Ring 0 before FW runs, and on RX Ring 4 after FW runs. */
+    if (rx_ring_pop(_rx_mcu, pkt) || rx_ring_pop(_rx_mcu_wa, pkt)) {
+      if (pkt.size() >= sizeof(MtkMcuRxd) - 4) {
+        const auto *rxd = reinterpret_cast<const MtkMcuRxd *>(pkt.data());
+        if (rxd->seq == seq) {
+          out = std::move(pkt);
+          return true;
+        }
+      }
+      continue;
+    }
+    if (now_ms() >= deadline) return false;
+    plat::sleep_ms(1);
+  }
+}
+
+bool MtkDevice::mcu_send(uint8_t cid, uint8_t ext_cid, uint8_t set_query,
+                         const void *payload, size_t len, bool wait_rsp,
+                         std::vector<uint8_t> *rsp, unsigned timeout_ms) {
+  _mcu_seq = (_mcu_seq + 1) & 0x0fu;
+  if (_mcu_seq == 0) _mcu_seq = 1;
+  const uint8_t seq = _mcu_seq;
+
+  std::vector<uint8_t> msg(sizeof(MtkMcuTxd) + len, 0);
+  if (len && payload) std::memcpy(msg.data() + sizeof(MtkMcuTxd), payload, len);
+
+  auto *txd = reinterpret_cast<MtkMcuTxd *>(msg.data());
+  txd->txd[0] = field_prep(MT_TXD0_TX_BYTES, static_cast<uint32_t>(msg.size())) |
+                field_prep(MT_TXD0_PKT_FMT, MT_TX_TYPE_CMD) |
+                field_prep(MT_TXD0_Q_IDX, MT_TX_MCU_PORT_RX_Q0);
+  txd->txd[1] = MT_TXD1_LONG_FORMAT | field_prep(MT_TXD1_HDR_FORMAT, MT_HDR_FORMAT_CMD);
+
+  txd->len = static_cast<uint16_t>(msg.size() - sizeof(txd->txd));
+  txd->pq_id = mcu_pq_id(MT_TX_PORT_IDX_MCU, MT_TX_MCU_PORT_RX_Q0);
+  txd->pkt_type = MCU_PKT_ID;
+  txd->seq = seq;
+  txd->cid = cid;
+  txd->ext_cid = ext_cid;
+  txd->set_query = set_query;
+  txd->ext_cid_ack = ext_cid ? 1 : 0;
+  txd->s2d_index = MCU_S2D_H2N;
+
+  if (!tx_ring_push(_tx_mcu, msg.data(), msg.size(), true)) return false;
+  if (!wait_rsp) return true;
+
+  std::vector<uint8_t> tmp;
+  if (!mcu_wait_response(seq, tmp, timeout_ms)) return false;
+  if (rsp) *rsp = std::move(tmp);
+  return true;
+}
+
+bool MtkDevice::mcu_send_uni(uint16_t cid, const void *payload, size_t len,
+                             bool wait_rsp, unsigned timeout_ms) {
+  _mcu_seq = (_mcu_seq + 1) & 0x0fu;
+  if (_mcu_seq == 0) _mcu_seq = 1;
+  const uint8_t seq = _mcu_seq;
+
+  std::vector<uint8_t> msg(sizeof(MtkMcuUniTxd) + len, 0);
+  if (len && payload) std::memcpy(msg.data() + sizeof(MtkMcuUniTxd), payload, len);
+
+  auto *txd = reinterpret_cast<MtkMcuUniTxd *>(msg.data());
+  txd->txd[0] = field_prep(MT_TXD0_TX_BYTES, static_cast<uint32_t>(msg.size())) |
+                field_prep(MT_TXD0_PKT_FMT, MT_TX_TYPE_CMD) |
+                field_prep(MT_TXD0_Q_IDX, MT_TX_MCU_PORT_RX_Q0);
+  txd->txd[1] = MT_TXD1_LONG_FORMAT | field_prep(MT_TXD1_HDR_FORMAT, MT_HDR_FORMAT_CMD);
+
+  txd->len = static_cast<uint16_t>(msg.size() - sizeof(txd->txd));
+  txd->cid = cid;
+  txd->pkt_type = MCU_PKT_ID;
+  txd->seq = seq;
+  txd->s2d_index = MCU_S2D_H2N;
+  txd->option = MCU_CMD_UNI_EXT_ACK;
+
+  if (!tx_ring_push(_tx_mcu, msg.data(), msg.size(), true)) return false;
+  if (!wait_rsp) return true;
+
+  std::vector<uint8_t> rsp;
+  return mcu_wait_response(seq, rsp, timeout_ms);
+}
+
+bool MtkDevice::mcu_send_scatter(const uint8_t *data, size_t len, std::string &error) {
+  constexpr size_t kChunk = 4096;
+  size_t off = 0;
+  while (off < len) {
+    const size_t n = std::min(kChunk, len - off);
+    if (!tx_ring_push(_tx_fwdl, data + off, n, true)) {
+      error = "FWDL scatter TX failed at offset " + std::to_string(off);
+      return false;
+    }
+    off += n;
+  }
+  return true;
+}
+
+/* --------------------------------------------------------------------------
+ * Firmware Download (Patch + RAM)
+ * -------------------------------------------------------------------------- */
+int MtkDevice::mcu_patch_sem_ctrl(bool get) {
+  struct {
+    uint32_t op;
+  } req{get ? PATCH_SEM_GET : PATCH_SEM_RELEASE};
+  std::vector<uint8_t> rsp;
+  if (!mcu_send(MCU_CMD_PATCH_SEM_CONTROL, 0, MCU_Q_NA, &req, sizeof(req), true, &rsp, 3000))
+    return -1;
+  if (rsp.size() < sizeof(MtkMcuRxd) - 4 + 1) return -1;
+  return rsp[sizeof(MtkMcuRxd) - 4];
+}
+
+bool MtkDevice::mcu_init_download(uint32_t addr, uint32_t len, uint32_t mode) {
+  struct {
+    uint32_t addr;
+    uint32_t len;
+    uint32_t mode;
+  } req{addr, len, mode};
+  const uint8_t cid = (addr == 0x200000u || addr == 0x900000u)
+                          ? MCU_CMD_PATCH_START_REQ
+                          : MCU_CMD_TARGET_ADDRESS_LEN_REQ;
+  return mcu_send(cid, 0, MCU_Q_NA, &req, sizeof(req), true, nullptr, 3000);
+}
+
+bool MtkDevice::mcu_start_patch() {
+  struct {
+    uint8_t check_crc;
+    uint8_t reserved[3];
+  } req{0, {0, 0, 0}};
+  std::vector<uint8_t> rsp;
+  return mcu_send(MCU_CMD_PATCH_FINISH_REQ, 0, MCU_Q_NA, &req, sizeof(req), true, &rsp, 3000);
+}
+
+bool MtkDevice::mcu_start_firmware(uint32_t override_addr, uint32_t option) {
+  struct {
+    uint32_t option;
+    uint32_t addr;
+  } req{option, override_addr};
+  return mcu_send(MCU_CMD_FW_START_REQ, 0, MCU_Q_NA, &req, sizeof(req), true, nullptr, 3000);
+}
+
+bool MtkDevice::load_patch(const std::string &path, std::string &error) {
+  int sem = mcu_patch_sem_ctrl(true);
+  if (sem == PATCH_IS_DL) {
+    log("ROM patch already loaded");
+    return true;
+  }
+  if (sem != PATCH_NOT_DL_SEM_SUCCESS) {
+    error = "failed to acquire patch semaphore (status=" + std::to_string(sem) + ")";
+    return false;
+  }
+
+  std::vector<uint8_t> fw;
+  if (!read_file_bytes(path, fw, error)) {
+    mcu_patch_sem_ctrl(false);
+    return false;
+  }
+  if (fw.size() < sizeof(MtkPatchHdr)) {
+    mcu_patch_sem_ctrl(false);
+    error = "patch image too small";
+    return false;
+  }
+
+  const auto *hdr = reinterpret_cast<const MtkPatchHdr *>(fw.data());
+  const uint32_t n_region = bswap32(hdr->desc.n_region);
+  log("loading ROM patch (" + std::to_string(n_region) + " regions, " +
+      std::to_string(fw.size()) + " bytes)");
+
+  bool ok = true;
+  for (uint32_t i = 0; i < n_region; i++) {
+    const auto *sec = reinterpret_cast<const MtkPatchSec *>(
+        fw.data() + sizeof(MtkPatchHdr) + i * sizeof(MtkPatchSec));
+    if ((bswap32(sec->type) & PATCH_SEC_TYPE_MASK) != PATCH_SEC_TYPE_INFO) {
+      error = "unsupported patch section type";
+      ok = false;
+      break;
+    }
+    const uint32_t addr = bswap32(sec->addr);
+    const uint32_t len = bswap32(sec->len);
+    const uint32_t offs = bswap32(sec->offs);
+    const uint32_t sec_info = bswap32(sec->sec_key_idx);
+    if (offs + len > fw.size()) {
+      error = "patch section out of bounds";
+      ok = false;
+      break;
+    }
+
+    uint32_t mode = DL_MODE_NEED_RSP;
+    if (sec_info != PATCH_SEC_NOT_SUPPORT) {
+      const uint32_t enc = field_get(PATCH_SEC_ENC_TYPE_MASK, sec_info);
+      if (enc == PATCH_SEC_ENC_TYPE_AES) {
+        mode |= DL_MODE_ENCRYPT |
+                (field_prep(DL_MODE_KEY_IDX, sec_info & PATCH_SEC_ENC_AES_KEY_MASK) &
+                 DL_MODE_KEY_IDX) |
+                DL_MODE_RESET_SEC_IV;
+      } else if (enc == PATCH_SEC_ENC_TYPE_SCRAMBLE) {
+        mode |= DL_MODE_ENCRYPT | DL_CONFIG_ENCRY_MODE_SEL | DL_MODE_RESET_SEC_IV;
+      }
+    }
+
+    if (!mcu_init_download(addr, len, mode)) {
+      error = "patch init_download failed for region " + std::to_string(i);
+      ok = false;
+      break;
+    }
+    if (!mcu_send_scatter(fw.data() + offs, len, error)) {
+      ok = false;
+      break;
+    }
+  }
+
+  if (ok && !mcu_start_patch()) {
+    error = "patch start failed";
+    ok = false;
+  }
+
+  const int rel = mcu_patch_sem_ctrl(false);
+  if (rel != PATCH_REL_SEM_SUCCESS && ok) {
+    error = "failed to release patch semaphore (status=" + std::to_string(rel) + ")";
+    return false;
+  }
+  return ok;
+}
+
+bool MtkDevice::load_ram(const std::string &path, std::string &error) {
+  std::vector<uint8_t> fw;
+  if (!read_file_bytes(path, fw, error)) return false;
+  if (fw.size() < sizeof(MtkFwTrailer)) {
+    error = "RAM firmware too small";
+    return false;
+  }
+
+  const auto *hdr = reinterpret_cast<const MtkFwTrailer *>(fw.data() + fw.size() - sizeof(MtkFwTrailer));
+  const size_t regions_size = static_cast<size_t>(hdr->n_region) * sizeof(MtkFwRegion);
+  if (fw.size() < sizeof(MtkFwTrailer) + regions_size) {
+    error = "RAM firmware trailer invalid";
+    return false;
+  }
+
+  log("loading RAM firmware (" + std::to_string(hdr->n_region) + " regions, " +
+      std::to_string(fw.size()) + " bytes, ver=" + std::string(hdr->fw_ver, 10) + ")");
+
+  size_t offset = 0;
+  uint32_t override_addr = 0;
+  uint32_t option = 0;
+
+  for (uint8_t i = 0; i < hdr->n_region; i++) {
+    const auto *reg = reinterpret_cast<const MtkFwRegion *>(
+        reinterpret_cast<const uint8_t *>(hdr) - (hdr->n_region - i) * sizeof(MtkFwRegion));
+    const uint32_t len = reg->len;
+    const uint32_t addr = reg->addr;
+
+    if (offset + len > fw.size()) {
+      error = "RAM region out of bounds";
+      return false;
+    }
+    if (!(reg->feature_set & FW_FEATURE_NON_DL)) {
+      if (reg->feature_set & FW_FEATURE_OVERRIDE_ADDR) override_addr = addr;
+
+      uint32_t mode = DL_MODE_NEED_RSP;
+      if (reg->feature_set & FW_FEATURE_SET_ENCRYPT) {
+        mode |= DL_MODE_ENCRYPT | DL_MODE_RESET_SEC_IV |
+                field_prep(DL_MODE_KEY_IDX, field_get(FW_FEATURE_SET_KEY_IDX, reg->feature_set));
+      }
+      if (reg->feature_set & FW_FEATURE_ENCRY_MODE) mode |= DL_CONFIG_ENCRY_MODE_SEL;
+
+      if (!mcu_init_download(addr, len, mode)) {
+        error = "RAM init_download failed for region " + std::to_string(i);
+        return false;
+      }
+      if (!mcu_send_scatter(fw.data() + offset, len, error)) return false;
+    }
+    offset += len;
+  }
+
+  if (override_addr) option |= FW_START_OVERRIDE;
+  if (!mcu_start_firmware(override_addr, option)) {
+    error = "RAM start_firmware failed";
+    return false;
+  }
+  return true;
+}
+
+bool MtkDevice::load_firmware(const std::string &fw_dir, std::string &error) {
+  wr(MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
+  set(MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS);
+
+  /* Restart download engine in case FW was previously running. */
+  (void)mcu_send(MCU_CMD_RESTART_DL_REQ, 0, MCU_Q_NA, nullptr, 0, false);
+  if (!poll_reg(MT_CONN_ON_MISC, MT_TOP_MISC_FW_STATE, MT_TOP_MISC2_FW_PWR_ON, 1000)) {
+    log("note: MT_CONN_ON_MISC not in FW_PWR_ON before patch load (continuing)");
+  }
+
+  std::string patch_file = "WIFI_MT7922_patch_mcu_1_1_hdr.bin";
+  std::string ram_file = "WIFI_RAM_CODE_MT7922_1.bin";
+  if (_chip_id == 0x7961) {
+    patch_file = "WIFI_MT7961_patch_mcu_1_2_hdr.bin";
+    ram_file = "WIFI_RAM_CODE_MT7961_1.bin";
+  }
+
+  if (!load_patch(plat::path_join(fw_dir, patch_file), error)) return false;
+  if (!load_ram(plat::path_join(fw_dir, ram_file), error)) return false;
+
+  if (!poll_reg(MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY, MT_TOP_MISC2_FW_N9_RDY, 1500)) {
+    error = "timeout waiting for MT_TOP_MISC2_FW_N9_RDY (MISC=" + hex32(rr(MT_CONN_ON_MISC)) + ")";
+    return false;
+  }
+
+  _fw_loaded = true;
+  log("MT7922 firmware booted and ready!");
+  return true;
+}
+
+/* --------------------------------------------------------------------------
+ * MAC Init, Monitor/AWDL Setup & Channel Switching
+ * -------------------------------------------------------------------------- */
+bool MtkDevice::mcu_set_eeprom() {
+  struct {
+    uint8_t buffer_mode;
+    uint8_t format;
+    uint16_t len;
+  } req{0 /* EE_MODE_EFUSE */, 0 /* EE_FORMAT_WHOLE */, 0};
+  return mcu_send(MCU_CMD_EXT_CID, MCU_EXT_CMD_EFUSE_BUFFER_MODE, MCU_Q_SET, &req, sizeof(req),
+                  true);
+}
+
+bool MtkDevice::mac_init(std::string &error) {
+  if (!mcu_set_eeprom()) {
+    error = "MCU EFUSE_BUFFER_MODE failed";
+    return false;
+  }
+
+  rmw(MT_MDP_DCR1, MT_MDP_DCR1_MAX_RX_LEN, field_prep(MT_MDP_DCR1_MAX_RX_LEN, 1536));
+  set(MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN);
+  /* Explicitly disable Ethernet header translation so we receive raw 802.11 frames. */
+  clear(MT_MDP_DCR0, MT_MDP_DCR0_RX_HDR_TRANS_EN);
+
+  clear(MT_ARB_SCR_BAND0, MT_ARB_SCR_TX_DISABLE | MT_ARB_SCR_RX_DISABLE);
+
+  /* Accept AWDL Action frames & Data frames; drop FCS errors and noisy control frames. */
+  const uint32_t rfcr = MT_WF_RFCR_DROP_FCSFAIL | MT_WF_RFCR_DROP_VERSION |
+                        MT_WF_RFCR_DROP_CTS | MT_WF_RFCR_DROP_RTS |
+                        MT_WF_RFCR_DROP_CTL_RSV | MT_WF_RFCR_DROP_NDPA |
+                        MT_WF_RFCR_DROP_UNWANTED_CTL;
+  wr(MT_WF_RFCR_BAND0, rfcr);
+  wr(MT_WF_RFCR1_BAND0, MT_WF_RFCR1_DROP_ACK | MT_WF_RFCR1_DROP_BF_POLL |
+                            MT_WF_RFCR1_DROP_BA | MT_WF_RFCR1_DROP_CFEND |
+                            MT_WF_RFCR1_DROP_CFACK);
+  return true;
+}
+
+bool MtkDevice::open(const Options &options, std::string &error) {
+  _verbose = options.verbose;
+  if (!probe(error)) return false;
+  if (!dma_init(error)) return false;
+  if (!load_firmware(options.firmware_dir, error)) return false;
+  if (!mac_init(error)) return false;
+  return true;
+}
+
+bool MtkDevice::set_address(const uint8_t address[6]) {
+  std::memcpy(_mac.data(), address, 6);
+
+#pragma pack(push, 1)
+  struct {
+    uint8_t omac_idx;
+    uint8_t band_idx;
+    uint16_t pad;
+    uint16_t tag;
+    uint16_t len;
+    uint8_t active;
+    uint8_t link_idx;
+    uint8_t omac_addr[6];
+  } dev_req{};
+#pragma pack(pop)
+  dev_req.omac_idx = 0;
+  dev_req.band_idx = 0;
+  dev_req.tag = DEV_INFO_ACTIVE;
+  dev_req.len = 12;
+  dev_req.active = 1;
+  dev_req.link_idx = 0;
+  std::memcpy(dev_req.omac_addr, address, 6);
+
+  if (!mcu_send_uni(MCU_UNI_CMD_DEV_INFO_UPDATE, &dev_req, sizeof(dev_req), true)) {
+    log("WARNING: DEV_INFO_UPDATE failed");
+    return false;
+  }
+
+  /* Register BSS 0 with AWDL BSSID 00:25:00:ff:94:73 so hardware ACKs unicast frames. */
+#pragma pack(push, 1)
+  struct {
+    uint8_t bss_idx;
+    uint8_t pad[3];
+    uint16_t tag;
+    uint16_t len;
+    uint8_t active;
+    uint8_t omac_idx;
+    uint8_t hw_bss_idx;
+    uint8_t band_idx;
+    uint32_t conn_type;
+    uint8_t conn_state;
+    uint8_t wmm_idx;
+    uint8_t bssid[6];
+    uint16_t bmc_tx_wlan_idx;
+    uint16_t bcn_interval;
+    uint8_t dtim_period;
+    uint8_t phymode;
+    uint16_t sta_idx;
+    uint16_t nonht_basic_phy;
+    uint8_t phymode_ext;
+    uint8_t link_idx;
+  } bss_req{};
+#pragma pack(pop)
+  bss_req.bss_idx = 0;
+  bss_req.tag = UNI_BSS_INFO_BASIC;
+  bss_req.len = sizeof(bss_req) - 4;
+  bss_req.active = 1;
+  bss_req.omac_idx = 0;
+  bss_req.hw_bss_idx = 0;
+  bss_req.band_idx = 0;
+  bss_req.conn_type = CONNECTION_IBSS_ADHOC;
+  bss_req.conn_state = 0; /* connected/active */
+  bss_req.wmm_idx = 0;
+  static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+  std::memcpy(bss_req.bssid, kAwdlBssid, 6);
+  bss_req.bmc_tx_wlan_idx = 0;
+  bss_req.bcn_interval = 100;
+  bss_req.dtim_period = 1;
+  bss_req.phymode = 0x1e; /* OFDM + HT + VHT */
+  bss_req.sta_idx = 0;
+  bss_req.nonht_basic_phy = 0x02; /* OFDM */
+
+  if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &bss_req, sizeof(bss_req), true)) {
+    log("WARNING: BSS_INFO_UPDATE failed");
+    return false;
+  }
+  return true;
+}
+
+bool MtkDevice::mcu_set_chan_cmd(uint8_t ext_cid, uint8_t ch, unsigned width_mhz) {
+#pragma pack(push, 1)
+  struct {
+    uint8_t control_ch;
+    uint8_t center_ch;
+    uint8_t bw;
+    uint8_t tx_streams_num;
+    uint8_t rx_streams;
+    uint8_t switch_reason;
+    uint8_t band_idx;
+    uint8_t center_ch2;
+    uint16_t cac_case;
+    uint8_t channel_band;
+    uint8_t rsv0;
+    uint32_t outband_freq;
+    uint8_t txpower_drop;
+    uint8_t ap_bw;
+    uint8_t ap_center_ch;
+    uint8_t rsv1[57];
+  } req{};
+#pragma pack(pop)
+  static_assert(sizeof(req) == 76, "chan_info req must be 76 bytes");
+
+  req.control_ch = ch;
+  req.center_ch = center_channel_for(ch, width_mhz);
+  req.bw = (width_mhz == 80) ? CMD_CBW_80MHZ : (width_mhz == 40 ? CMD_CBW_40MHZ : CMD_CBW_20MHZ);
+  req.tx_streams_num = 2; /* MT7922 is 2x2 */
+  req.rx_streams = (ext_cid == MCU_EXT_CMD_CHANNEL_SWITCH) ? 2 : 0x3; /* num vs antenna mask */
+  req.switch_reason = CH_SWITCH_NORMAL;
+  req.band_idx = 0;
+  req.channel_band = (ch <= 14) ? 0 : 1; /* 0 = 2.4 GHz, 1 = 5 GHz */
+
+  return mcu_send(MCU_CMD_EXT_CID, ext_cid, MCU_Q_SET, &req, sizeof(req), true);
+}
+
+bool MtkDevice::set_channel(uint8_t channel, unsigned width_mhz) {
+  if (channel <= 14) width_mhz = 20;
+  if (!mcu_set_chan_cmd(MCU_EXT_CMD_SET_RX_PATH, channel, width_mhz)) return false;
+  if (!mcu_set_chan_cmd(MCU_EXT_CMD_CHANNEL_SWITCH, channel, width_mhz)) return false;
+  _channel = channel;
+  _width_mhz = width_mhz;
+  if (_verbose) {
+    log("tuned to ch " + std::to_string(channel) + " (" + std::to_string(width_mhz) + " MHz)");
+  }
+  return true;
+}
+
+bool MtkDevice::start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t address[6]) {
+  if (!set_address(address)) return false;
+  return set_channel(channel, width_mhz);
+}
+
+/* --------------------------------------------------------------------------
+ * Raw 802.11 TX & RX Data Path
+ * -------------------------------------------------------------------------- */
+bool MtkDevice::transmit(const uint8_t *frame, size_t len, unsigned rate_mbps) {
+  if (!_dma_running || !frame || len < 16 || len > DmaPool32::kPageBytes) return false;
+  tx_ring_reclaim(_tx_data);
+  const uint32_t next = (_tx_data.head + 1) % _tx_data.count;
+  if (next == _tx_data.tail) return false;
+
+  const uint32_t idx = _tx_data.head;
+  std::memcpy(_tx_data.bufs[idx].va, frame, len);
+
+  const uint16_t fc = static_cast<uint16_t>(frame[0] | (frame[1] << 8));
+  const uint16_t sc = static_cast<uint16_t>(frame[22] | (frame[23] << 8));
+  const uint8_t fc_type = static_cast<uint8_t>((fc >> 2) & 0x3u);
+  const uint8_t fc_stype = static_cast<uint8_t>((fc >> 4) & 0xfu);
+  const bool multicast = (frame[4] & 1u) != 0;
+  const size_t hdr_len = ieee80211_hdrlen(fc);
+
+  auto *txwi = reinterpret_cast<uint32_t *>(_tx_data.txwi[idx].va);
+  std::memset(txwi, 0, MT_TXD_SIZE + sizeof(MtkHwTxp));
+
+  txwi[0] = field_prep(MT_TXD0_TX_BYTES, static_cast<uint32_t>(len + MT_TXD_SIZE)) |
+            field_prep(MT_TXD0_PKT_FMT, MT_TX_TYPE_CT) |
+            field_prep(MT_TXD0_Q_IDX, MT_LMAC_AC00);
+  txwi[1] = MT_TXD1_LONG_FORMAT |
+            field_prep(MT_TXD1_WLAN_IDX, 0) |
+            field_prep(MT_TXD1_OWN_MAC, 0) |
+            field_prep(MT_TXD1_HDR_FORMAT, MT_HDR_FORMAT_802_11) |
+            field_prep(MT_TXD1_HDR_INFO, static_cast<uint32_t>(hdr_len / 2));
+  txwi[2] = field_prep(MT_TXD2_FRAME_TYPE, fc_type) |
+            field_prep(MT_TXD2_SUB_TYPE, fc_stype) |
+            field_prep(MT_TXD2_MULTICAST, multicast ? 1u : 0u) |
+            MT_TXD2_FIX_RATE | MT_TXD2_HTC_VLD;
+  txwi[3] = field_prep(MT_TXD3_REM_TX_COUNT, multicast ? 1u : 7u) |
+            MT_TXD3_BA_DISABLE | MT_TXD3_SN_VALID |
+            field_prep(MT_TXD3_SEQ, (sc >> 4) & 0xfffu) |
+            (multicast ? MT_TXD3_NO_ACK : 0u);
+  txwi[6] = MT_TXD6_FIXED_BW | field_prep(MT_TXD6_TX_RATE, ofdm_rate_val(rate_mbps));
+  txwi[7] = field_prep(MT_TXD7_TYPE, fc_type) |
+            field_prep(MT_TXD7_SUB_TYPE, fc_stype) |
+            field_prep(MT_TXD7_SPE_IDX, 24u);
+
+  auto *txp = reinterpret_cast<MtkHwTxp *>(_tx_data.txwi[idx].va + MT_TXD_SIZE);
+  _tx_token = (_tx_token + 1) & 0x1fffu;
+  txp->msdu_id[0] = static_cast<uint16_t>(_tx_token | MT_MSDU_ID_VALID);
+  txp->ptr[0].buf0 = _tx_data.bufs[idx].pa;
+  txp->ptr[0].len0 = static_cast<uint16_t>((len & MT_TXD_LEN_MASK) | MT_TXD_LEN_LAST);
+
+  MtkDesc *d = _tx_data.descs();
+  d[idx].buf0 = _tx_data.txwi[idx].pa;
+  d[idx].buf1 = 0;
+  d[idx].info = 0;
+  plat::mem_barrier();
+  d[idx].ctrl = field_prep(MT_DMA_CTL_SD_LEN0, static_cast<uint32_t>(MT_TXD_SIZE + sizeof(MtkHwTxp))) |
+                MT_DMA_CTL_LAST_SEC0;
+  plat::mem_barrier();
+
+  _tx_data.head = next;
+  wr(_tx_data.reg_base + 0x8, _tx_data.head);
+  return true;
+}
+
+bool MtkDevice::parse_rx_packet(const uint8_t *buf, size_t len, RxFrame &out) {
+  if (len < 24) return false;
+  const auto *rxd = reinterpret_cast<const uint32_t *>(buf);
+  const uint32_t rxd0 = rxd[0];
+  const uint32_t rxd1 = rxd[1];
+  const uint32_t rxd2 = rxd[2];
+  const uint32_t rxd3 = rxd[3];
+
+  const uint32_t pkt_type = field_get(MT_RXD0_PKT_TYPE, rxd0);
+  if (pkt_type != PKT_TYPE_NORMAL) return false;
+  if (rxd1 & MT_RXD1_NORMAL_FCS_ERR) return false;
+  if (rxd2 & (MT_RXD2_NORMAL_AMSDU_ERR | MT_RXD2_NORMAL_MAX_LEN_ERROR | MT_RXD2_NORMAL_HDR_TRANS))
+    return false;
+
+  const uint32_t total_len = field_get(MT_RXD0_LENGTH, rxd0);
+  if (total_len > len) return false;
+
+  size_t ofs = 6 * 4; /* 24-byte base RXD */
+  if (rxd1 & MT_RXD1_NORMAL_GROUP_4) ofs += 4 * 4;
+  if (rxd1 & MT_RXD1_NORMAL_GROUP_1) ofs += 4 * 4;
+  if (rxd1 & MT_RXD1_NORMAL_GROUP_2) ofs += 2 * 4;
+
+  int8_t dbm = -127;
+  if (rxd1 & MT_RXD1_NORMAL_GROUP_3) {
+    if (ofs + 8 > total_len) return false;
+    const auto *rxv = reinterpret_cast<const uint32_t *>(buf + ofs);
+    uint32_t v1 = rxv[1];
+    ofs += 2 * 4;
+    if (rxd1 & MT_RXD1_NORMAL_GROUP_5) {
+      if (ofs + 18 * 4 > total_len) return false;
+      v1 = *reinterpret_cast<const uint32_t *>(buf + ofs + 6 * 4);
+      ofs += 18 * 4;
+    }
+    const int rcpi0 = static_cast<int>(field_get(MT_PRXV_RCPI0, v1));
+    if (rcpi0 > 0) dbm = static_cast<int8_t>((rcpi0 - 220) / 2);
+  }
+
+  const uint32_t remove_pad = field_get(MT_RXD2_NORMAL_HDR_OFFSET, rxd2);
+  ofs += 2 * remove_pad;
+  if (ofs >= total_len) return false;
+
+  out.data = buf + ofs;
+  out.len = total_len - ofs;
+  out.dbm = dbm;
+  out.channel = static_cast<uint8_t>(field_get(MT_RXD3_NORMAL_CH_FREQ, rxd3));
+  if (out.channel == 0) out.channel = _channel;
+  return out.len >= 16;
+}
+
+size_t MtkDevice::poll(const RxHandler &on_rx) {
+  if (!_dma_running) return 0;
+
+  /* Drain async MCU events / TX-free rings so they never stall. */
+  std::vector<uint8_t> pkt;
+  while (rx_ring_pop(_rx_mcu, pkt)) {}
+  while (rx_ring_pop(_rx_mcu_wa, pkt)) {}
+  tx_ring_reclaim(_tx_data);
+
+  size_t count = 0;
+  for (int budget = 0; budget < 64; budget++) {
+    if (!rx_ring_pop(_rx_data, pkt)) break;
+    RxFrame f;
+    if (parse_rx_packet(pkt.data(), pkt.size(), f)) {
+      if (on_rx) on_rx(f);
+      count++;
+    }
+  }
+  return count;
+}
+
+void MtkDevice::close() {
+  if (_dma_running && _proxy.is_open()) {
+    std::string err;
+    dma_disable(false, err);
+  }
+  _dma_running = false;
+  _fw_loaded = false;
+}
+
+} // namespace mtk
