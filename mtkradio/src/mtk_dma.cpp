@@ -60,13 +60,21 @@ bool DmaPool32::init(size_t want_pages, size_t min_pages, std::string &error) {
   std::vector<ULONG_PTR> high_frames;
   low_frames.reserve(want_pages);
 
-  /* Probe in batches, holding high (>4 GiB) frames temporarily so Windows hands
-   * us fresh physical frames on subsequent calls, then releasing high frames. */
-  constexpr size_t kBatchPages = 16384; /* 64 MiB per batch */
-  constexpr size_t kMaxHighPages = 262144; /* cap at 1 GiB temporary hold */
+  /* Probe in batches, holding high (>= 4 GiB) frames temporarily so Windows hands
+   * us fresh physical frames on subsequent calls, then releasing high frames.
+   * On a freshly booted 16-64 GiB PC, free pages at the head of the list are
+   * often above 4 GiB, so allow scanning up to 60% of available RAM. */
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  size_t max_high_pages = 262144; /* 1 GiB fallback */
+  if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > (512ULL << 20)) {
+    max_high_pages = static_cast<size_t>((ms.ullAvailPhys * 6 / 10) / kPageBytes);
+  }
+
+  constexpr size_t kBatchPages = 65536; /* 256 MiB per batch */
   std::vector<ULONG_PTR> batch(kBatchPages);
 
-  for (int round = 0; round < 24 && low_frames.size() < want_pages; round++) {
+  for (int round = 0; round < 256 && low_frames.size() < want_pages; round++) {
     ULONG_PTR got = kBatchPages;
     if (!AllocateUserPhysicalPages(GetCurrentProcess(), &got, batch.data()) || got == 0)
       break;
@@ -76,7 +84,7 @@ bool DmaPool32::init(size_t want_pages, size_t min_pages, std::string &error) {
       else
         high_frames.push_back(batch[i]);
     }
-    if (high_frames.size() >= kMaxHighPages)
+    if (high_frames.size() >= max_high_pages)
       break;
   }
 
