@@ -174,14 +174,7 @@ bool MtkDevice::poll_reg(uint32_t addr, uint32_t mask, uint32_t want, unsigned t
  * Probe & Power Management
  * -------------------------------------------------------------------------- */
 bool MtkDevice::driver_own(std::string &error) {
-  /* 1. Take CONN_INFRA host ownership (__mt792xe_mcu_drv_pmctrl). */
-  for (int i = 0; i < 10; i++) {
-    wr(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
-    plat::sleep_ms(2);
-    if (poll_reg(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC, 0, 50)) break;
-  }
-
-  /* 2. Take WF subsystem driver ownership (mt7921e_driver_own). */
+  /* Take WF subsystem driver ownership (mt7921e_driver_own). */
   const uint32_t reg = remap_l1(MT_TOP_LPCR_HOST_BAND0);
   _proxy.write32(reg, MT_TOP_LPCR_HOST_DRV_OWN);
   const uint64_t deadline = now_ms() + 500;
@@ -1139,6 +1132,7 @@ void MtkDevice::close() {
   if (_dma_running && _proxy.is_open()) {
     std::string err;
     dma_disable(false, err);
+    wfsys_reset(err);
   }
   _dma_running = false;
   _fw_loaded = false;
