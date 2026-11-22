@@ -352,6 +352,9 @@ constexpr uint32_t MT_TXD3_SEQ = genmask(27, 16);
 constexpr uint32_t MT_TXD3_REM_TX_COUNT = genmask(15, 11);
 constexpr uint32_t MT_TXD3_NO_ACK = bit(0);
 
+constexpr uint32_t MT_TXD5_TX_STATUS_HOST = bit(10);
+constexpr uint32_t MT_TXD5_PID = genmask(7, 0);
+
 constexpr uint32_t MT_TXD6_TX_RATE = genmask(29, 16);
 constexpr uint32_t MT_TXD6_FIXED_BW = bit(2);
 
@@ -446,6 +449,7 @@ constexpr uint8_t MCU_EXT_CMD_SET_RX_PATH = 0x4e;
 /* CE MCU Command IDs (cid = below, ext_cid = 0, set_query = MCU_Q_SET) */
 constexpr uint8_t MCU_CE_CMD_SET_RX_FILTER = 0x0a;
 constexpr uint8_t MCU_CE_CMD_SET_CHAN_DOMAIN = 0x0f;
+constexpr uint8_t MCU_CE_CMD_SET_EDCA_PARMS = 0x1d;
 constexpr uint32_t MT7921_FILTER_FCSFAIL = bit(2);
 constexpr uint32_t MT7921_FILTER_CONTROL = bit(5);
 constexpr uint32_t MT7921_FILTER_OTHER_BSS = bit(6);
@@ -454,6 +458,7 @@ constexpr uint32_t MT7921_FILTER_ENABLE = bit(31);
 /* Unified MCU Command IDs */
 constexpr uint16_t MCU_UNI_CMD_DEV_INFO_UPDATE = 0x01;
 constexpr uint16_t MCU_UNI_CMD_BSS_INFO_UPDATE = 0x02;
+constexpr uint16_t MCU_UNI_CMD_STA_REC_UPDATE = 0x03;
 
 /* Patch semaphore status */
 constexpr uint8_t PATCH_SEM_RELEASE = 0;
@@ -492,12 +497,19 @@ constexpr uint8_t CMD_CBW_40MHZ = 1;
 constexpr uint8_t CMD_CBW_80MHZ = 2;
 constexpr uint8_t CH_SWITCH_NORMAL = 0;
 
-/* UNI DEV/BSS TLV tags */
+/* UNI DEV/BSS/STA TLV tags */
 constexpr uint16_t DEV_INFO_ACTIVE = 0;
 constexpr uint16_t UNI_BSS_INFO_BASIC = 0;
 constexpr uint16_t UNI_BSS_INFO_QBSS = 15;
-constexpr uint32_t CONNECTION_INFRA_STA = bit(1);
-constexpr uint32_t CONNECTION_IBSS_ADHOC = bit(2);
+constexpr uint16_t STA_REC_BASIC = 0;
+constexpr uint16_t EXTRA_INFO_VER = bit(0);
+constexpr uint16_t EXTRA_INFO_NEW = bit(1);
+constexpr uint32_t CONNECTION_INFRA_STA = bit(0) | bit(16);
+constexpr uint32_t CONNECTION_IBSS_ADHOC = bit(2) | bit(18);
+constexpr uint32_t CONNECTION_INFRA_BC = bit(5) | bit(16);
+constexpr uint8_t CONN_STATE_DISCONNECT = 0;
+constexpr uint8_t CONN_STATE_CONNECT = 1;
+constexpr uint8_t CONN_STATE_PORT_SECURE = 2;
 
 #pragma pack(push, 1)
 struct MtkMcuTxd {
