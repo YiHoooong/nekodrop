@@ -228,7 +228,9 @@ int main(int argc, char **argv) {
             const uint8_t *frame = nullptr;
             size_t frame_len = 0;
             if (strip_radiotap(cmd_buf.data(), cmd_buf.size(), frame, frame_len)) {
-              dev.transmit(frame, frame_len, 24);
+              /* Use 6 Mbps OFDM for mgmt/AWDL Action frames (reliable sync), 54 Mbps for Data. */
+              const unsigned rate = ((frame[0] & 0x0cu) == 0x08u) ? 54u : 6u;
+              dev.transmit(frame, frame_len, rate);
             }
           } else if (hdr.type == RADIO_LINK_SET_CHANNEL && cmd_buf.size() >= 1) {
             const uint8_t ch = cmd_buf[0];

@@ -401,8 +401,8 @@ bool MtkDevice::dma_enable(std::string &error) {
 }
 
 bool MtkDevice::dma_init(std::string &error) {
-  /* Need ~480 4 KiB pages (< 2 MiB) below 4 GiB. Request 1024 to ensure runs. */
-  if (!_dma.init(1024, 512, error)) return false;
+  /* Need ~920 4 KiB pages (< 4 MiB) below 4 GiB for 512-entry RX data ring + TX/MCU rings. */
+  if (!_dma.init(2048, 1100, error)) return false;
   log("32-bit DMA pool locked " + std::to_string(_dma.pages_locked()) + " pages (< 4 GiB)");
 
   /* Register close-ops so RegProxy stops WFDMA even if this process crashes. */
@@ -429,8 +429,8 @@ bool MtkDevice::dma_init(std::string &error) {
     return false;
 
   if (!alloc_rx_ring(_rx_mcu, MT_RX_EVENT_RING_BASE, 16, error)) return false;
-  if (!alloc_rx_ring(_rx_mcu_wa, MT_RX_MCU_WA_RING_BASE, 64, error)) return false;
-  if (!alloc_rx_ring(_rx_data, MT_RX_DATA_RING_BASE, 128, error)) return false;
+  if (!alloc_rx_ring(_rx_mcu_wa, MT_RX_MCU_WA_RING_BASE, 128, error)) return false;
+  if (!alloc_rx_ring(_rx_data, MT_RX_DATA_RING_BASE, 512, error)) return false;
 
   _dma.trim();
   log("WFDMA rings allocated (" + std::to_string(_dma.pages_used()) + " pages used)");
@@ -1184,24 +1184,31 @@ bool MtkDevice::mcu_set_chan_cmd(uint8_t ext_cid, uint8_t ch, unsigned width_mhz
 
 bool MtkDevice::set_channel(uint8_t channel, unsigned width_mhz) {
   if (channel <= 14) width_mhz = 20;
-  if (!mcu_set_chan_cmd(MCU_EXT_CMD_SET_RX_PATH, channel, width_mhz)) return false;
+  const bool band_changed = !_rx_path_set || ((channel <= 14) != (_channel <= 14));
+  if (band_changed) {
+    if (!mcu_set_chan_cmd(MCU_EXT_CMD_SET_RX_PATH, channel, width_mhz)) return false;
+  }
   if (!mcu_set_chan_cmd(MCU_EXT_CMD_CHANNEL_SWITCH, channel, width_mhz)) return false;
 
-  /* Configure RX filter via MCU so firmware allows frames from other BSSes (promiscuous/monitor). */
+  if (!_rx_path_set) {
+    /* Configure RX filter once via MCU so firmware allows frames from other BSSes. */
 #pragma pack(push, 1)
-  struct {
-    uint8_t rsv[4];
-    uint8_t mode;
-    uint8_t rsv2[3];
-    uint32_t fif;
-    uint32_t bit_map;
-    uint8_t bit_op;
-    uint8_t pad[51];
-  } rxfilter_req{};
+    struct {
+      uint8_t rsv[4];
+      uint8_t mode;
+      uint8_t rsv2[3];
+      uint32_t fif;
+      uint32_t bit_map;
+      uint8_t bit_op;
+      uint8_t pad[51];
+    } rxfilter_req{};
 #pragma pack(pop)
-  rxfilter_req.mode = 1;
-  rxfilter_req.fif = MT7921_FILTER_ENABLE | MT7921_FILTER_OTHER_BSS;
-  (void)mcu_send(MCU_CE_CMD_SET_RX_FILTER, 0, MCU_Q_SET, &rxfilter_req, sizeof(rxfilter_req), false);
+    rxfilter_req.mode = 1;
+    rxfilter_req.fif = MT7921_FILTER_ENABLE | MT7921_FILTER_OTHER_BSS;
+    (void)mcu_send(MCU_CE_CMD_SET_RX_FILTER, 0, MCU_Q_SET, &rxfilter_req, sizeof(rxfilter_req),
+                   false);
+    _rx_path_set = true;
+  }
   /* Also clear DROP_OTHER_BEACON / DROP_OTHER_UC / DROP_OTHER_BSS directly in RFCR. */
   const uint32_t rfcr = MT_WF_RFCR_DROP_FCSFAIL | MT_WF_RFCR_DROP_VERSION |
                         MT_WF_RFCR_DROP_CTS | MT_WF_RFCR_DROP_RTS |
@@ -1355,7 +1362,7 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
 
   size_t count = 0;
   auto drain_rx = [&](Ring &ring) {
-    for (int budget = 0; budget < 64; budget++) {
+    for (int budget = 0; budget < 256; budget++) {
       if (!rx_ring_pop(ring, pkt)) break;
       if (_verbose && pkt.size() >= 40) {
         const auto *w = reinterpret_cast<const uint32_t *>(pkt.data());

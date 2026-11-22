@@ -148,6 +148,7 @@ private:
   bool _verbose = false;
   bool _dma_running = false;
   bool _fw_loaded = false;
+  bool _rx_path_set = false;
 
   Ring _tx_data;
   Ring _tx_fwdl;

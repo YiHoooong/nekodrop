@@ -260,7 +260,8 @@ int main(int argc, char **argv) {
         const uint8_t *frame = nullptr;
         size_t flen = 0;
         if (strip_radiotap(c.payload.data(), c.payload.size(), frame, flen)) {
-          dev.transmit(frame, flen, 6);
+          const unsigned rate = ((frame[0] & 0x0cu) == 0x08u) ? 54u : 6u;
+          dev.transmit(frame, flen, rate);
         }
       } else if (c.type == RADIO_LINK_SET_CHANNEL && c.payload.size() >= 1) {
         const uint8_t ch = c.payload[0];
