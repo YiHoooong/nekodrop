@@ -356,13 +356,16 @@ constexpr uint32_t MT_TXD5_TX_STATUS_HOST = bit(10);
 constexpr uint32_t MT_TXD5_PID = genmask(7, 0);
 
 constexpr uint32_t MT_TXD6_TX_RATE = genmask(29, 16);
+constexpr uint32_t MT_TXD6_SGI = genmask(15, 14);
 constexpr uint32_t MT_TXD6_FIXED_BW = bit(2);
+constexpr uint32_t MT_TXD6_BW = genmask(1, 0);
 
 constexpr uint32_t MT_TXD7_TYPE = genmask(21, 20);
 constexpr uint32_t MT_TXD7_SUB_TYPE = genmask(19, 16);
 constexpr uint32_t MT_TXD7_SPE_IDX = genmask(15, 11);
 
 /* TX rate encoding in MT_TXD6_TX_RATE */
+constexpr uint32_t MT_TX_RATE_NSS = genmask(12, 10);
 constexpr uint32_t MT_TX_RATE_MODE = genmask(9, 6);
 constexpr uint32_t MT_TX_RATE_IDX = genmask(5, 0);
 constexpr uint32_t MT_PHY_TYPE_OFDM = 1;
@@ -502,6 +505,9 @@ constexpr uint16_t DEV_INFO_ACTIVE = 0;
 constexpr uint16_t UNI_BSS_INFO_BASIC = 0;
 constexpr uint16_t UNI_BSS_INFO_QBSS = 15;
 constexpr uint16_t STA_REC_BASIC = 0;
+constexpr uint16_t STA_REC_BA = 6;
+constexpr uint16_t STA_REC_HT = 9;
+constexpr uint16_t STA_REC_WTBL = 13;
 constexpr uint16_t EXTRA_INFO_VER = bit(0);
 constexpr uint16_t EXTRA_INFO_NEW = bit(1);
 constexpr uint32_t CONNECTION_INFRA_STA = bit(0) | bit(16);
@@ -510,6 +516,19 @@ constexpr uint32_t CONNECTION_INFRA_BC = bit(5) | bit(16);
 constexpr uint8_t CONN_STATE_DISCONNECT = 0;
 constexpr uint8_t CONN_STATE_CONNECT = 1;
 constexpr uint8_t CONN_STATE_PORT_SECURE = 2;
+
+/* MT7921/MT7922 WTBL & Block Ack constants */
+constexpr uint16_t MT792X_WTBL_SIZE = 20;
+constexpr uint16_t MT792X_WTBL_RESERVED = 19;
+constexpr uint8_t WTBL_RESET_AND_SET = 1;
+constexpr uint8_t WTBL_SET = 2;
+constexpr uint16_t WTBL_GENERIC = 0;
+constexpr uint16_t WTBL_RX = 1;
+constexpr uint16_t WTBL_HT = 2;
+constexpr uint16_t WTBL_HDR_TRANS = 6;
+constexpr uint16_t WTBL_BA = 8;
+constexpr uint8_t MT_BA_TYPE_RECIPIENT = 2;
+constexpr uint8_t RST_BA_MAC_TID_MATCH = 0;
 
 #pragma pack(push, 1)
 struct MtkMcuTxd {

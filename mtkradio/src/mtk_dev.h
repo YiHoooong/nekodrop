@@ -27,6 +27,19 @@ struct RxFrame {
   uint8_t channel = 0;
 };
 
+struct TxParams {
+  bool is_ht = false;
+  uint8_t rate_mbps = 6; /* Legacy OFDM Mbps (6..54) when !is_ht */
+  uint8_t mcs = 0;       /* HT MCS (0..15) when is_ht */
+  bool sgi = false;      /* Short GI when is_ht */
+  uint8_t bw = 0;        /* 0 = 20 MHz, 1 = 40 MHz, 2 = 80 MHz */
+  bool no_ack = false;   /* IEEE80211_RADIOTAP_F_TX_NOACK (0x0008) */
+};
+
+/* Strip radiotap header and extract TX rate (Legacy OFDM / HT MCS+SGI+BW) and NO_ACK flag. */
+bool parse_tx_radiotap(const uint8_t *buf, size_t len, const uint8_t *&frame, size_t &frame_len,
+                       TxParams &params);
+
 struct Ring {
   uint32_t reg_base = 0; /* BAR0 offset of desc_base */
   uint32_t count = 0;
@@ -66,7 +79,9 @@ public:
   bool set_channel(uint8_t channel, unsigned width_mhz);
   bool set_address(const uint8_t address[6]);
 
-  /* Injects a raw 802.11 frame (no FCS) at fixed OFDM rate (e.g. 6 or 24 Mbps). */
+  /* Injects a raw 802.11 frame (no FCS) with explicit TX rate / HT MCS / NO_ACK parameters. */
+  bool transmit(const uint8_t *frame, size_t len, const TxParams &params);
+  /* Convenience overload for fixed legacy OFDM rate (e.g. 6 or 24 Mbps). */
   bool transmit(const uint8_t *frame, size_t len, unsigned rate_mbps = 6);
 
   /* Polls RX data + MCU rings and invokes `on_rx` for each received 802.11 frame. */
@@ -104,7 +119,8 @@ private:
 
   bool tx_ring_push(Ring &r, const void *data, size_t len, bool wait_done = false);
   void tx_ring_reclaim(Ring &r);
-  bool rx_ring_pop(Ring &r, std::vector<uint8_t> &out);
+  bool rx_ring_pop(Ring &r, std::vector<uint8_t> &out, bool commit = true);
+  void rx_ring_commit(Ring &r);
 
   /* MCU commands */
   bool mcu_send(uint8_t cid, uint8_t ext_cid, uint8_t set_query,
@@ -124,13 +140,36 @@ private:
   bool mcu_start_patch();
   bool mcu_start_firmware(uint32_t override_addr, uint32_t option);
 
-  /* MAC / Channel / RX parsing */
+  /* MAC / Channel / RX parsing / Hardware RX Block Ack */
   bool mac_init(std::string &error);
   bool mcu_set_eeprom();
   bool mcu_set_chan_cmd(uint8_t ext_cid, uint8_t ch, unsigned width_mhz);
   bool parse_rx_packet(const uint8_t *buf, size_t len, RxFrame &out);
 
+  int find_peer_wcid(const uint8_t mac[6]);
+  int get_or_add_peer_wcid(const uint8_t mac[6]);
+  bool mcu_register_peer(uint8_t wcid, const uint8_t mac[6]);
+  bool mcu_set_rx_ba(uint8_t wcid, const uint8_t mac[6], uint8_t tid, uint16_t ssn,
+                     uint16_t winsize, bool amsdu, bool enable);
+  void snoop_rx_ba(const uint8_t *frame, size_t len);
+  void snoop_tx_ba(const uint8_t *frame, size_t len);
+
   void log(const std::string &msg);
+
+  struct PeerEntry {
+    bool in_use = false;
+    std::array<uint8_t, 6> mac{};
+    uint64_t last_used_ms = 0;
+  };
+  struct PendingAddba {
+    bool valid = false;
+    std::array<uint8_t, 6> peer_mac{};
+    uint8_t tid = 0;
+    uint8_t token = 0;
+    uint16_t ssn = 0;
+    bool amsdu = true;
+    uint64_t ts_ms = 0;
+  };
 
   Logger _log;
   RegProxy _proxy;
@@ -156,6 +195,10 @@ private:
   Ring _rx_mcu;
   Ring _rx_mcu_wa;
   Ring _rx_data;
+
+  std::array<PeerEntry, MT792X_WTBL_RESERVED> _peers{}; /* slots 1..18 */
+  std::array<PendingAddba, 32> _pending_addba{};
+  std::vector<uint8_t> _rx_pkt_buf;
 };
 
 } // namespace mtk

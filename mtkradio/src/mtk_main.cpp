@@ -93,16 +93,6 @@ void build_rx_radiotap(const mtk::RxFrame &f, std::vector<uint8_t> &out) {
   std::memcpy(out.data() + sizeof(rt), f.data, f.len);
 }
 
-/* Strip radiotap header from client TX payload (returns pointer to 802.11 frame). */
-bool strip_radiotap(const uint8_t *buf, size_t len, const uint8_t *&frame, size_t &frame_len) {
-  if (len < 4) return false;
-  const uint16_t rt_len = static_cast<uint16_t>(buf[2] | (buf[3] << 8));
-  if (rt_len >= len) return false;
-  frame = buf + rt_len;
-  frame_len = len - rt_len;
-  return frame_len >= 16;
-}
-
 bool is_awdl_bssid(const uint8_t *frame, size_t len) {
   if (len < 22) return false;
   static constexpr uint8_t kAwdl[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
@@ -259,9 +249,9 @@ int main(int argc, char **argv) {
       if (c.type == RADIO_LINK_TX) {
         const uint8_t *frame = nullptr;
         size_t flen = 0;
-        if (strip_radiotap(c.payload.data(), c.payload.size(), frame, flen)) {
-          const unsigned rate = ((frame[0] & 0x0cu) == 0x08u) ? 54u : 6u;
-          dev.transmit(frame, flen, rate);
+        mtk::TxParams tx_params{};
+        if (mtk::parse_tx_radiotap(c.payload.data(), c.payload.size(), frame, flen, tx_params)) {
+          dev.transmit(frame, flen, tx_params);
         }
       } else if (c.type == RADIO_LINK_SET_CHANNEL && c.payload.size() >= 1) {
         const uint8_t ch = c.payload[0];

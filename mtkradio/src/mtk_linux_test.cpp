@@ -58,7 +58,7 @@ struct MinimalRadiotap {
 };
 #pragma pack(pop)
 
-void build_rx_radiotap(const mtk::RxFrame &f, std::vector<uint8_t> &out) {
+void build_rx_wire(const mtk::RxFrame &f, std::vector<uint8_t> &out) {
   MinimalRadiotap rt{};
   rt.version = 0;
   rt.length = sizeof(rt);
@@ -67,18 +67,13 @@ void build_rx_radiotap(const mtk::RxFrame &f, std::vector<uint8_t> &out) {
   rt.flags = (f.channel <= 14) ? 0x00a0u : 0x0140u;
   rt.dbm = f.dbm;
 
-  out.resize(sizeof(rt) + f.len);
-  std::memcpy(out.data(), &rt, sizeof(rt));
-  std::memcpy(out.data() + sizeof(rt), f.data, f.len);
-}
+  const uint32_t payload_len = static_cast<uint32_t>(sizeof(rt) + f.len);
+  const radio_link_header hdr{static_cast<uint16_t>(RADIO_LINK_RX), 0, payload_len};
 
-bool strip_radiotap(const uint8_t *buf, size_t len, const uint8_t *&frame, size_t &frame_len) {
-  if (len < 4) return false;
-  const uint16_t rt_len = static_cast<uint16_t>(buf[2] | (buf[3] << 8));
-  if (rt_len >= len) return false;
-  frame = buf + rt_len;
-  frame_len = len - rt_len;
-  return frame_len >= 16;
+  out.resize(sizeof(hdr) + payload_len);
+  std::memcpy(out.data(), &hdr, sizeof(hdr));
+  std::memcpy(out.data() + sizeof(hdr), &rt, sizeof(rt));
+  std::memcpy(out.data() + sizeof(hdr) + sizeof(rt), f.data, f.len);
 }
 
 bool write_all(int fd, const void *buf, size_t len) {
@@ -190,14 +185,21 @@ int main(int argc, char **argv) {
     uint8_t bssid_filter[6] = {0};
     bool filter_active = false;
     std::vector<uint8_t> rx_wire;
+    rx_wire.reserve(4160);
     std::vector<uint8_t> cmd_buf;
+    cmd_buf.reserve(4160);
+    uint64_t last_active_ms = 0;
 
     while (!g_stop) {
+      size_t tx_drained = 0;
       if (client < 0) {
         pollfd pfd{srv, POLLIN, 0};
         if (::poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN)) {
           client = ::accept(srv, nullptr, nullptr);
           if (client >= 0) {
+            const int sock_buf = 4 << 20; /* 4 MiB socket buffers for AirDrop bursts */
+            (void)::setsockopt(client, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof(sock_buf));
+            (void)::setsockopt(client, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof(sock_buf));
             log_line("owl client connected");
             radio_link_hello hello{RADIO_LINK_VERSION, dev.channel(),
                                    static_cast<uint8_t>(dev.width_mhz()), {0, 0}};
@@ -209,7 +211,8 @@ int main(int argc, char **argv) {
         }
       } else {
         pollfd pfd{client, POLLIN, 0};
-        while (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+        while (tx_drained < 64 && ::poll(&pfd, 1, 0) > 0 &&
+               (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
           radio_link_header hdr{};
           if (!read_all(client, &hdr, sizeof(hdr)) || hdr.length > RADIO_LINK_MAX_PAYLOAD) {
             log_line("owl client disconnected");
@@ -224,13 +227,14 @@ int main(int argc, char **argv) {
             client = -1;
             break;
           }
+          tx_drained++;
           if (hdr.type == RADIO_LINK_TX) {
             const uint8_t *frame = nullptr;
             size_t frame_len = 0;
-            if (strip_radiotap(cmd_buf.data(), cmd_buf.size(), frame, frame_len)) {
-              /* Use 6 Mbps OFDM for mgmt/AWDL Action frames (reliable sync), 54 Mbps for Data. */
-              const unsigned rate = ((frame[0] & 0x0cu) == 0x08u) ? 54u : 6u;
-              dev.transmit(frame, frame_len, rate);
+            mtk::TxParams tx_params{};
+            if (mtk::parse_tx_radiotap(cmd_buf.data(), cmd_buf.size(), frame, frame_len,
+                                       tx_params)) {
+              dev.transmit(frame, frame_len, tx_params);
             }
           } else if (hdr.type == RADIO_LINK_SET_CHANNEL && cmd_buf.size() >= 1) {
             const uint8_t ch = cmd_buf[0];
@@ -253,13 +257,17 @@ int main(int argc, char **argv) {
         if (filter_active) {
           if (f.len < 22 || std::memcmp(f.data + 16, bssid_filter, 6) != 0) return;
         }
-        build_rx_radiotap(f, rx_wire);
-        if (!send_msg(client, RADIO_LINK_RX, rx_wire.data(), rx_wire.size())) {
+        build_rx_wire(f, rx_wire);
+        if (!write_all(client, rx_wire.data(), rx_wire.size())) {
           ::close(client);
           client = -1;
         }
       });
-      if (n == 0) mtk::plat::sleep_ms(1);
+      if (n > 0 || tx_drained > 0) {
+        last_active_ms = mtk::plat::now_ms();
+      } else if (mtk::plat::now_ms() - last_active_ms >= 2) {
+        mtk::plat::sleep_ms(1);
+      }
     }
 
     if (client >= 0) ::close(client);
