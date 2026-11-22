@@ -1065,6 +1065,8 @@ bool MtkDevice::mac_init(std::string &error) {
     (void)mcu_send(MCU_CE_CMD_SET_CHAN_DOMAIN, 0, MCU_Q_SET, dom.data(), dom.size(), false);
   }
 
+  /* MAX_RX_LEN fields are in 8-byte units (1536 * 8 = 12,288 B, matching Linux mt7921);
+   * host RX DMA buffers are 4 KiB pages (DmaPool32::kPageBytes). */
   rmw(MT_MDP_DCR1, MT_MDP_DCR1_MAX_RX_LEN, field_prep(MT_MDP_DCR1_MAX_RX_LEN, 1536));
   /* Explicitly disable hardware de-AMSDU and Ethernet header translation for raw 802.11 frames. */
   clear(MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN | MT_MDP_DCR0_RX_HDR_TRANS_EN);
@@ -1397,6 +1399,15 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
     uint16_t ht_cap;
     uint16_t ht_rsv;
 
+    /* sta_rec_vht (16 B, Connac2) */
+    uint16_t vht_tag;
+    uint16_t vht_len;
+    uint32_t vht_cap;
+    uint16_t vht_rx_mcs_map;
+    uint16_t vht_tx_mcs_map;
+    uint8_t rts_bw_sig;
+    uint8_t vht_rsv[3];
+
     /* STA_REC_WTBL outer TLV header (4 B) */
     uint16_t wtbl_tlv_tag;
     uint16_t wtbl_tlv_len;
@@ -1447,14 +1458,23 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
     uint8_t wht_af;
     uint8_t wht_mm;
     uint8_t wht_rsv[4];
+
+    /* wtbl_vht (12 B) */
+    uint16_t wvht_tag;
+    uint16_t wvht_len;
+    uint8_t wvht_ldpc;
+    uint8_t wvht_dyn_bw;
+    uint8_t wvht_vht;
+    uint8_t wvht_txop_ps;
+    uint8_t wvht_rsv[4];
   };
 #pragma pack(pop)
-  static_assert(sizeof(PeerStaRecMsg) == 100, "PeerStaRecMsg must be 100 bytes");
+  static_assert(sizeof(PeerStaRecMsg) == 128, "PeerStaRecMsg must be 128 bytes");
 
   PeerStaRecMsg req{};
   req.bss_idx = 0;
   req.wlan_idx_lo = wcid;
-  req.tlv_num = 3;
+  req.tlv_num = 4;
   req.is_tlv_append = 1;
   req.muar_idx = 0;
 
@@ -1469,14 +1489,20 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
 
   req.ht_tag = STA_REC_HT;
   req.ht_len = 8;
-  req.ht_cap = 0x016eu;
+  req.ht_cap = 0x016fu; /* HT RX LDPC, 40 MHz, SMPS disabled, SGI20/40, RX STBC 1, Max AMSDU 3839B */
+
+  req.vht_tag = STA_REC_VHT;
+  req.vht_len = 16;
+  req.vht_cap = 0x03800130u; /* Max MPDU 3895B, RX LDPC, SGI80, RX STBC 1, Max AMPDU Exp 7 (1 MiB) */
+  req.vht_rx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
+  req.vht_tx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
 
   req.wtbl_tlv_tag = STA_REC_WTBL;
-  req.wtbl_tlv_len = 64; /* 4 + 8 + 20 + 12 + 8 + 12 */
+  req.wtbl_tlv_len = 76; /* 4 + 8 + 20 + 12 + 8 + 12 + 12 */
 
   req.wtbl_wlan_idx_lo = wcid;
   req.wtbl_operation = WTBL_RESET_AND_SET;
-  req.wtbl_tlv_num = 4;
+  req.wtbl_tlv_num = 5;
 
   req.gen_tag = WTBL_GENERIC;
   req.gen_len = 20;
@@ -1498,7 +1524,12 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
   req.wht_len = 12;
   req.wht_ht = 1;
   req.wht_ldpc = 1;
-  req.wht_af = 3;
+  req.wht_af = 7; /* max(ht_af=3, vht_af=7) for 1 MiB VHT A-MPDU */
+
+  req.wvht_tag = WTBL_VHT;
+  req.wvht_len = 12;
+  req.wvht_ldpc = 1;
+  req.wvht_vht = 1;
 
   if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true)) {
     log("WARNING: peer STA_REC_UPDATE failed for wcid=" + std::to_string(wcid) + " peer=" +
@@ -1818,9 +1849,6 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
             MT_TXD3_BA_DISABLE | MT_TXD3_SN_VALID |
             field_prep(MT_TXD3_SEQ, (sc >> 4) & 0xfffu) |
             (no_ack ? MT_TXD3_NO_ACK : 0u);
-  if (_verbose) {
-    txwi[5] = MT_TXD5_TX_STATUS_HOST | field_prep(MT_TXD5_PID, 5u);
-  }
   if (params.is_ht) {
     txwi[6] = MT_TXD6_FIXED_BW |
               field_prep(MT_TXD6_BW, params.bw) |
@@ -1929,19 +1957,6 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
       if (uncommited >= 16) {
         rx_ring_commit(ring);
         uncommited = 0;
-      }
-      if (_verbose && _rx_pkt_buf.size() >= 40) {
-        const auto *w = reinterpret_cast<const uint32_t *>(_rx_pkt_buf.data());
-        if (field_get(MT_RXD0_PKT_TYPE, w[0]) == PKT_TYPE_TXS) {
-          const uint32_t *txs = w + 2;
-          const int8_t pwr = static_cast<int8_t>(txs[1] & 0xffu);
-          log("TXS: txs0=" + hex32(txs[0]) + " txs1=" + hex32(txs[1]) +
-              " txs2=" + hex32(txs[2]) + " txs3=" + hex32(txs[3]) +
-              " err=" + std::to_string((txs[0] >> 16) & 7u) +
-              " pwr_dbm=" + std::to_string(pwr / 2) +
-              " pid=" + std::to_string((txs[3] >> 24) & 0xffu));
-          continue;
-        }
       }
       RxFrame f;
       if (parse_rx_packet(_rx_pkt_buf.data(), _rx_pkt_buf.size(), f)) {
