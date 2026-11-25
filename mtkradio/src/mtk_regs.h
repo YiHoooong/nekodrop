@@ -290,6 +290,8 @@ constexpr uint32_t MT_WTBL_UPDATE = 0x820d4230;
 constexpr uint32_t MT_WTBL_UPDATE_WLAN_IDX = genmask(9, 0);
 constexpr uint32_t MT_WTBL_UPDATE_ADM_COUNT_CLEAR = bit(12);
 constexpr uint32_t MT_WTBL_UPDATE_BUSY = bit(31);
+constexpr uint32_t MT_WTBL_LMAC_OFFS = 0x38000u;
+constexpr uint32_t MT_WTBL_LMAC_STRIDE = 0x100u;
 
 /* --------------------------------------------------------------------------
  * WFDMA Descriptor (mt76/dma.h struct mt76_desc)
@@ -372,6 +374,13 @@ constexpr uint32_t MT_TX_RATE_IDX = genmask(5, 0);
 constexpr uint32_t MT_PHY_TYPE_OFDM = 1;
 constexpr uint32_t MT_PHY_TYPE_HT = 2;
 constexpr uint32_t MT_PHY_TYPE_VHT = 4;
+constexpr uint32_t MT_PHY_TYPE_HE_SU = 8;
+
+/* TX_FREE (PKT_TYPE_TXRX_NOTIFY = 6) fields (mt76_connac2_mac.h / luobodrop tx.c) */
+constexpr uint32_t MT_TX_FREE_MSDU_CNT = genmask(25, 16);
+constexpr uint32_t MT_TX_FREE_PAIR = bit(31);
+constexpr uint32_t MT_TX_FREE_TOKEN = genmask(30, 16);
+constexpr uint32_t MT_TX_FREE_STATUS = genmask(14, 13);
 
 /* Hardware TXP (mt76_connac.h struct mt76_connac_hw_txp) */
 constexpr uint16_t MT_MSDU_ID_VALID = 0x8000u;
@@ -418,6 +427,10 @@ constexpr uint32_t MT_RXD2_NORMAL_AMSDU_ERR = bit(23);
 constexpr uint32_t MT_RXD2_NORMAL_MAX_LEN_ERROR = bit(24);
 
 constexpr uint32_t MT_RXD3_NORMAL_CH_FREQ = genmask(15, 8);
+constexpr uint32_t MT_RXD4_NORMAL_PF_MODE = genmask(1, 0); /* Connac2 split A-MSDU part (0=whole) */
+constexpr uint32_t MT_PRXV_TX_RATE = genmask(3, 0);
+constexpr uint32_t MT_PRXV_FRAME_MODE = genmask(14, 12);
+constexpr uint32_t MT_PRXV_TX_MODE = genmask(27, 24);
 constexpr uint32_t MT_PRXV_RCPI0 = genmask(7, 0);
 
 /* --------------------------------------------------------------------------
@@ -505,17 +518,25 @@ constexpr uint8_t CH_SWITCH_NORMAL = 0;
 /* UNI DEV/BSS/STA TLV tags */
 constexpr uint16_t DEV_INFO_ACTIVE = 0;
 constexpr uint16_t UNI_BSS_INFO_BASIC = 0;
+constexpr uint16_t UNI_BSS_INFO_RLM = 2;
 constexpr uint16_t UNI_BSS_INFO_QBSS = 15;
 constexpr uint16_t STA_REC_BASIC = 0;
+constexpr uint16_t STA_REC_RA = 1;
 constexpr uint16_t STA_REC_BA = 6;
+constexpr uint16_t STA_REC_STATE = 7;
 constexpr uint16_t STA_REC_HT = 9;
 constexpr uint16_t STA_REC_VHT = 10;
 constexpr uint16_t STA_REC_WTBL = 13;
+constexpr uint16_t STA_REC_HE = 14;
+constexpr uint16_t STA_REC_PHY = 21;
+constexpr uint16_t STA_REC_HE_V2 = 25;
 constexpr uint16_t EXTRA_INFO_VER = bit(0);
 constexpr uint16_t EXTRA_INFO_NEW = bit(1);
 constexpr uint32_t CONNECTION_INFRA_STA = bit(0) | bit(16);
+constexpr uint32_t CONNECTION_INFRA_AP = bit(1) | bit(16);
 constexpr uint32_t CONNECTION_IBSS_ADHOC = bit(2) | bit(18);
 constexpr uint32_t CONNECTION_INFRA_BC = bit(5) | bit(16);
+constexpr uint8_t BSS_CONN_STATE_ACTIVE = 0; /* UNI_BSS_INFO_BASIC: 0 = active/connected */
 constexpr uint8_t CONN_STATE_DISCONNECT = 0;
 constexpr uint8_t CONN_STATE_CONNECT = 1;
 constexpr uint8_t CONN_STATE_PORT_SECURE = 2;

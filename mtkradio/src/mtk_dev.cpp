@@ -61,6 +61,42 @@ uint8_t center_channel_for(uint8_t ch, unsigned width_mhz) {
   return ch;
 }
 
+/* Compute 802.11 HT secondary channel offset (0=SCN, 1=SCA above, 3=SCB below). */
+uint8_t secondary_channel_offset(uint8_t ch, unsigned width_mhz) {
+  if (width_mhz <= 20 || ch <= 14) return 0;
+  const uint8_t center = center_channel_for(ch, width_mhz);
+  if (center == ch) return 0;
+  if (width_mhz == 40) return (center > ch) ? 1u : 3u;
+  /* 80 MHz: block starts at center - 6; sub-channels 0 and 2 have secondary above (SCA=1). */
+  const uint8_t base = (center >= 6u) ? static_cast<uint8_t>(center - 6u) : ch;
+  return (((ch - base) / 4u) % 2u == 0u) ? 1u : 3u;
+}
+
+const char *phy_mode_name(uint8_t mode) {
+  switch (mode) {
+    case 0: return "CCK";
+    case 1: return "OFDM";
+    case 2: return "HT";
+    case 3: return "HT-GF";
+    case 4: return "VHT";
+    case 8: return "HE-SU";
+    case 9: return "HE-EXT";
+    case 10: return "HE-TRIG";
+    case 11: return "HE-MU";
+    default: return "UNK";
+  }
+}
+
+unsigned bw_mhz_from_code(uint8_t bw) {
+  switch (bw & 3u) {
+    case 0: return 20;
+    case 1: return 40;
+    case 2: return 80;
+    case 3: return 160;
+    default: return 20;
+  }
+}
+
 /* Map OFDM Mbps to MT76 Connac2 OFDM rate index (mt76_connac_mac.c). */
 uint16_t ofdm_rate_val(unsigned mbps) {
   uint8_t idx = 0x0b; /* 6 Mbps */
@@ -464,6 +500,8 @@ bool MtkDevice::alloc_rx_ring(Ring &r, uint32_t reg_base, uint32_t count, std::s
   r.count = count;
   r.head = 0;
   r.tail = 0;
+  r.rx_frag.clear();
+  r.rx_discard = false;
   r.desc_buf = _dma.alloc(count * sizeof(MtkDesc), 256);
   if (!r.desc_buf) {
     error = "failed to allocate 32-bit DMA descriptors for RX ring";
@@ -574,6 +612,16 @@ bool MtkDevice::dma_init(std::string &error) {
   if (!alloc_rx_ring(_rx_mcu_wa, MT_RX_MCU_WA_RING_BASE, 128, error)) return false;
   if (!alloc_rx_ring(_rx_data, MT_RX_DATA_RING_BASE, 512, error)) return false;
 
+  /* Allocate 64 dedicated 4 KiB DMA payload pages for TX BA token slots so each in-flight
+   * frame's payload stays immutable until hardware releases its token via TX_FREE. */
+  for (size_t i = 0; i < kTxBaTokenSlots; i++) {
+    _tx_ba_bufs[i] = _dma.alloc_page();
+    if (!_tx_ba_bufs[i]) {
+      error = "failed to allocate 32-bit DMA TX BA token payload page";
+      return false;
+    }
+  }
+
   _dma.trim();
   log("WFDMA rings allocated (" + std::to_string(_dma.pages_used()) + " pages used)");
 
@@ -638,30 +686,63 @@ bool MtkDevice::tx_ring_push(Ring &r, const void *data, size_t len, bool wait_do
 
 bool MtkDevice::rx_ring_pop(Ring &r, std::vector<uint8_t> &out, bool commit) {
   MtkDesc *d = r.descs();
-  const uint32_t idx = r.tail;
-  const uint32_t ctrl = *static_cast<const volatile uint32_t *>(&d[idx].ctrl);
-  if (!(ctrl & MT_DMA_CTL_DMA_DONE)) return false;
+  bool consumed_any = false;
+  for (;;) {
+    const uint32_t idx = r.tail;
+    const uint32_t ctrl = *static_cast<const volatile uint32_t *>(&d[idx].ctrl);
+    if (!(ctrl & MT_DMA_CTL_DMA_DONE)) {
+      if (consumed_any && !commit) wr(r.reg_base + 0x8, r.head);
+      return false;
+    }
 
-  plat::mem_barrier();
-  const uint32_t len = field_get(MT_DMA_CTL_SD_LEN0, ctrl);
-  if (len > 0 && len <= DmaPool32::kPageBytes) {
-    out.assign(r.bufs[idx].va, r.bufs[idx].va + len);
-  } else {
-    out.clear();
+    plat::mem_barrier();
+    const uint32_t len = field_get(MT_DMA_CTL_SD_LEN0, ctrl);
+    const bool last = (ctrl & MT_DMA_CTL_LAST_SEC0) != 0;
+    const bool valid = (len > 0 && len <= DmaPool32::kPageBytes);
+
+    bool ready = false;
+    if (last && !r.rx_discard && r.rx_frag.empty()) {
+      /* Fast path: single-descriptor frame (<= 4096 B). */
+      if (valid) {
+        out.assign(r.bufs[idx].va, r.bufs[idx].va + len);
+        ready = true;
+      } else {
+        out.clear();
+      }
+    } else {
+      /* Multi-descriptor WFDMA RX continuation (e.g. >4 KiB A-MSDU up to MAX_RX_LEN = 12288 B). */
+      constexpr size_t kMaxReassembledRx = 12288;
+      if (!r.rx_discard && valid && r.rx_frag.size() + len <= kMaxReassembledRx) {
+        r.rx_frag.insert(r.rx_frag.end(), r.bufs[idx].va, r.bufs[idx].va + len);
+      } else {
+        r.rx_discard = true;
+        r.rx_frag.clear();
+      }
+      if (last) {
+        if (!r.rx_discard && !r.rx_frag.empty()) {
+          out.swap(r.rx_frag);
+          r.rx_frag.clear();
+          _stat_rx_reassembled++;
+          ready = true;
+        }
+        r.rx_discard = false;
+      }
+    }
+
+    /* Re-arm descriptor and advance head/tail; optionally defer cpu_idx MMIO doorbell. */
+    d[idx].buf0 = r.bufs[idx].pa;
+    d[idx].buf1 = 0;
+    d[idx].info = 0;
+    plat::mem_barrier();
+    d[idx].ctrl = field_prep(MT_DMA_CTL_SD_LEN0, static_cast<uint32_t>(DmaPool32::kPageBytes));
+    plat::mem_barrier();
+
+    r.head = idx;
+    r.tail = (r.tail + 1) % r.count;
+    consumed_any = true;
+    if (commit) wr(r.reg_base + 0x8, r.head);
+    if (ready) return true;
   }
-
-  /* Re-arm descriptor and advance head/tail; optionally defer cpu_idx MMIO doorbell. */
-  d[idx].buf0 = r.bufs[idx].pa;
-  d[idx].buf1 = 0;
-  d[idx].info = 0;
-  plat::mem_barrier();
-  d[idx].ctrl = field_prep(MT_DMA_CTL_SD_LEN0, static_cast<uint32_t>(DmaPool32::kPageBytes));
-  plat::mem_barrier();
-
-  r.head = idx;
-  r.tail = (r.tail + 1) % r.count;
-  if (commit) wr(r.reg_base + 0x8, r.head);
-  return !out.empty();
 }
 
 void MtkDevice::rx_ring_commit(Ring &r) {
@@ -677,6 +758,8 @@ bool MtkDevice::mcu_wait_response(uint8_t seq, std::vector<uint8_t> &out, unsign
   for (;;) {
     /* MCU responses arrive on RX Ring 0 before FW runs, and on RX Ring 4 after FW runs. */
     if (rx_ring_pop(_rx_mcu, pkt) || rx_ring_pop(_rx_mcu_wa, pkt)) {
+      /* Process any interleaved TX_FREE / TXS notifications so tokens are never dropped. */
+      if (handle_tx_event(pkt.data(), pkt.size())) continue;
       if (pkt.size() >= sizeof(MtkMcuRxd) - 4) {
         const auto *rxd = reinterpret_cast<const MtkMcuRxd *>(pkt.data());
         if (rxd->seq == seq) {
@@ -762,7 +845,19 @@ bool MtkDevice::mcu_send_uni(uint16_t cid, const void *payload, size_t len,
   if (!wait_rsp) return true;
 
   std::vector<uint8_t> rsp;
-  return mcu_wait_response(seq, rsp, timeout_ms);
+  if (!mcu_wait_response(seq, rsp, timeout_ms)) return false;
+  /* Verify Connac2 UNI event result code (eid=1, payload[0]=cid, payload[4..7]=status). */
+  if (rsp.size() >= sizeof(MtkMcuRxd) + 8) {
+    const auto *rxd = reinterpret_cast<const MtkMcuRxd *>(rsp.data());
+    if (rxd->eid == 1u && rsp[sizeof(MtkMcuRxd)] == static_cast<uint8_t>(cid)) {
+      const uint32_t uni_status = read_le32(rsp.data() + sizeof(MtkMcuRxd) + 4);
+      if (uni_status != 0u) {
+        log("WARNING: MCU_UNI cmd " + hex32(cid) + " failed status=" + hex32(uni_status));
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 bool MtkDevice::mcu_send_scatter(const uint8_t *data, size_t len, std::string &error) {
@@ -1150,11 +1245,129 @@ bool MtkDevice::open(const Options &options, std::string &error) {
   return true;
 }
 
+bool MtkDevice::mcu_update_bss_basic_and_rlm(uint8_t ch, unsigned width_mhz) {
+  if (ch <= 14) width_mhz = 20;
+  const bool is_5g = (ch > 14);
+
+  /* Register BSS 0 with AWDL BSSID 00:25:00:ff:94:73, full OFDM+HT+VHT+HE PHY flags,
+   * and QBSS QoS enable (matches luobodrop ConfigureAwdlUploadPort / station-port.c). */
+#pragma pack(push, 1)
+  struct BssBasicQbssReq {
+    uint8_t bss_idx;
+    uint8_t pad[3];
+    /* UNI_BSS_INFO_BASIC (32 B) */
+    uint16_t tag;
+    uint16_t len;
+    uint8_t active;
+    uint8_t omac_idx;
+    uint8_t hw_bss_idx;
+    uint8_t band_idx;
+    uint32_t conn_type;
+    uint8_t conn_state;
+    uint8_t wmm_idx;
+    uint8_t bssid[6];
+    uint16_t bmc_tx_wlan_idx;
+    uint16_t bcn_interval;
+    uint8_t dtim_period;
+    uint8_t phymode;
+    uint16_t sta_idx;
+    uint16_t nonht_basic_phy;
+    uint8_t phymode_ext;
+    uint8_t link_idx;
+    /* UNI_BSS_INFO_QBSS (8 B) */
+    uint16_t qbss_tag;
+    uint16_t qbss_len;
+    uint8_t qos;
+    uint8_t qbss_rsv[3];
+  };
+#pragma pack(pop)
+  static_assert(sizeof(BssBasicQbssReq) == 44, "BssBasicQbssReq must be 44 bytes");
+
+  BssBasicQbssReq bss_req{};
+  bss_req.bss_idx = 0;
+  bss_req.tag = UNI_BSS_INFO_BASIC;
+  bss_req.len = 32;
+  bss_req.active = 1;
+  bss_req.omac_idx = 0;
+  bss_req.hw_bss_idx = 0;
+  bss_req.band_idx = 0;
+  bss_req.conn_type = CONNECTION_INFRA_AP;
+  bss_req.conn_state = BSS_CONN_STATE_ACTIVE;
+  bss_req.wmm_idx = 0;
+  static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+  std::memcpy(bss_req.bssid, kAwdlBssid, 6);
+  bss_req.bmc_tx_wlan_idx = 0;
+  bss_req.bcn_interval = 100;
+  bss_req.dtim_period = 1;
+  /* 5 GHz: PHY_MODE_A(0x01)|AN(0x10)|AC(0x20)|AX_5G(0x80) = 0xb1;
+   * 2.4 GHz: PHY_MODE_B(0x02)|G(0x04)|GN(0x08)|AX_24G(0x40) = 0x4e. */
+  bss_req.phymode = is_5g ? 0xb1u : 0x4eu;
+  bss_req.sta_idx = 0;
+  /* 5 GHz: PHY_TYPE_BIT_OFDM(0x08)|HT(0x10)|VHT(0x20)|HE(0x40) = 0x78;
+   * 2.4 GHz: HR_DSSS(0x01)|ERP(0x02)|HT(0x10)|HE(0x40) = 0x53. */
+  bss_req.nonht_basic_phy = is_5g ? 0x0078u : 0x0053u;
+  bss_req.qbss_tag = UNI_BSS_INFO_QBSS;
+  bss_req.qbss_len = 8;
+  bss_req.qos = 1;
+
+  if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &bss_req, sizeof(bss_req), true)) {
+    log("WARNING: BSS_INFO_UPDATE (BASIC+QBSS) failed");
+    return false;
+  }
+
+  /* UNI_BSS_INFO_RLM (20 B): publish operating channel, 80 MHz center, and 2x2 streams. */
+#pragma pack(push, 1)
+  struct BssRlmReq {
+    uint8_t bss_idx;
+    uint8_t pad[3];
+    uint16_t tag;
+    uint16_t len;
+    uint8_t control_channel;
+    uint8_t center_chan;
+    uint8_t center_chan2;
+    uint8_t bw;
+    uint8_t tx_streams;
+    uint8_t rx_streams;
+    uint8_t short_st;
+    uint8_t ht_op_info;
+    uint8_t sco;
+    uint8_t band;
+    uint8_t pad2[2];
+  };
+#pragma pack(pop)
+  static_assert(sizeof(BssRlmReq) == 20, "BssRlmReq must be 20 bytes");
+
+  BssRlmReq rlm{};
+  rlm.bss_idx = 0;
+  rlm.tag = UNI_BSS_INFO_RLM;
+  rlm.len = 16;
+  rlm.control_channel = ch;
+  rlm.center_chan = center_channel_for(ch, width_mhz);
+  rlm.bw = (width_mhz == 80) ? CMD_CBW_80MHZ : (width_mhz == 40 ? CMD_CBW_40MHZ : CMD_CBW_20MHZ);
+  rlm.tx_streams = 2; /* MT7922 2x2 */
+  rlm.rx_streams = 3; /* 2-chain antenna mask (0x3) */
+  rlm.short_st = 1;   /* short slot time */
+  rlm.ht_op_info = (width_mhz >= 40) ? 4u : 0u; /* HT 40 MHz allowed */
+  rlm.sco = secondary_channel_offset(ch, width_mhz);
+  rlm.band = is_5g ? 1u : 0u;
+
+  if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &rlm, sizeof(rlm), true)) {
+    log("WARNING: BSS_INFO_UPDATE (RLM) failed");
+    return false;
+  }
+  return true;
+}
+
 bool MtkDevice::set_address(const uint8_t address[6]) {
   if (std::memcmp(_mac.data(), address, 6) != 0) {
     _peers.fill(PeerEntry{});
     _pending_addba.fill(PendingAddba{});
     _pending_tx_addba.fill(PendingAddba{});
+    _tx_ba_tokens.fill(TxTokenSlot{});
+    _tx_ba_in_flight = 0;
+    _tx_ba_next_slot = 0;
+    _split_amsdu.active = false;
+    _split_amsdu.buf.clear();
   }
   std::memcpy(_mac.data(), address, 6);
 
@@ -1183,52 +1396,7 @@ bool MtkDevice::set_address(const uint8_t address[6]) {
     return false;
   }
 
-  /* Register BSS 0 with AWDL BSSID 00:25:00:ff:94:73 so hardware ACKs unicast frames. */
-#pragma pack(push, 1)
-  struct {
-    uint8_t bss_idx;
-    uint8_t pad[3];
-    uint16_t tag;
-    uint16_t len;
-    uint8_t active;
-    uint8_t omac_idx;
-    uint8_t hw_bss_idx;
-    uint8_t band_idx;
-    uint32_t conn_type;
-    uint8_t conn_state;
-    uint8_t wmm_idx;
-    uint8_t bssid[6];
-    uint16_t bmc_tx_wlan_idx;
-    uint16_t bcn_interval;
-    uint8_t dtim_period;
-    uint8_t phymode;
-    uint16_t sta_idx;
-    uint16_t nonht_basic_phy;
-    uint8_t phymode_ext;
-    uint8_t link_idx;
-  } bss_req{};
-#pragma pack(pop)
-  bss_req.bss_idx = 0;
-  bss_req.tag = UNI_BSS_INFO_BASIC;
-  bss_req.len = sizeof(bss_req) - 4;
-  bss_req.active = 1;
-  bss_req.omac_idx = 0;
-  bss_req.hw_bss_idx = 0;
-  bss_req.band_idx = 0;
-  bss_req.conn_type = CONNECTION_IBSS_ADHOC;
-  bss_req.conn_state = CONN_STATE_CONNECT;
-  bss_req.wmm_idx = 0;
-  static constexpr uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
-  std::memcpy(bss_req.bssid, kAwdlBssid, 6);
-  bss_req.bmc_tx_wlan_idx = 0;
-  bss_req.bcn_interval = 100;
-  bss_req.dtim_period = 1;
-  bss_req.phymode = 0x1e; /* OFDM + HT + VHT */
-  bss_req.sta_idx = 0;
-  bss_req.nonht_basic_phy = 0x02; /* OFDM */
-
-  if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &bss_req, sizeof(bss_req), true)) {
-    log("WARNING: BSS_INFO_UPDATE failed");
+  if (!mcu_update_bss_basic_and_rlm(_channel, _width_mhz)) {
     return false;
   }
 
@@ -1297,6 +1465,7 @@ bool MtkDevice::set_address(const uint8_t address[6]) {
   edca_req.qos = 1;
   edca_req.wmm_idx = 0;
   (void)mcu_send(MCU_CE_CMD_SET_EDCA_PARMS, 0, MCU_Q_SET, &edca_req, sizeof(edca_req), false);
+  _mac_set = true;
   return true;
 }
 
@@ -1371,6 +1540,9 @@ bool MtkDevice::set_channel(uint8_t channel, unsigned width_mhz) {
 
   _channel = channel;
   _width_mhz = width_mhz;
+  if (_mac_set) {
+    (void)mcu_update_bss_basic_and_rlm(_channel, _width_mhz);
+  }
   if (_verbose) {
     log("tuned to ch " + std::to_string(channel) + " (" + std::to_string(width_mhz) +
         " MHz) RFCR=" + hex32(rr(MT_WF_RFCR_BAND0)) +
@@ -1381,6 +1553,8 @@ bool MtkDevice::set_channel(uint8_t channel, unsigned width_mhz) {
 }
 
 bool MtkDevice::start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t address[6]) {
+  _channel = channel;
+  _width_mhz = (channel <= 14) ? 20u : width_mhz;
   if (!set_address(address)) return false;
   return set_channel(channel, width_mhz);
 }
@@ -1406,8 +1580,13 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
       field_prep(MT_WTBL_UPDATE_WLAN_IDX, wcid) | MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
   (void)poll_reg(MT_WTBL_UPDATE, MT_WTBL_UPDATE_BUSY, 0, 100);
 
+  const bool is_5g = (_channel > 14);
+
+  /* Call 1 (104 B): STA_REC_BASIC + STA_REC_WTBL (WTBL_RESET_AND_SET with
+   * WTBL_GENERIC, WTBL_RX, WTBL_HDR_TRANS, WTBL_HT, WTBL_VHT).
+   * Matches luobodrop ProgramPeerRecord + ProgramSharedHePeer WTBL layout. */
 #pragma pack(push, 1)
-  struct PeerStaRecMsg {
+  struct PeerBaseWtblMsg {
     /* sta_req_hdr (8 B) */
     uint8_t bss_idx;
     uint8_t wlan_idx_lo;
@@ -1426,21 +1605,6 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
     uint16_t aid;
     uint8_t peer_addr[6];
     uint16_t extra_info;
-
-    /* sta_rec_ht (8 B) */
-    uint16_t ht_tag;
-    uint16_t ht_len;
-    uint16_t ht_cap;
-    uint16_t ht_rsv;
-
-    /* sta_rec_vht (16 B, Connac2) */
-    uint16_t vht_tag;
-    uint16_t vht_len;
-    uint32_t vht_cap;
-    uint16_t vht_rx_mcs_map;
-    uint16_t vht_tx_mcs_map;
-    uint8_t rts_bw_sig;
-    uint8_t vht_rsv[3];
 
     /* STA_REC_WTBL outer TLV header (4 B) */
     uint16_t wtbl_tlv_tag;
@@ -1503,33 +1667,23 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
     uint8_t wvht_rsv[4];
   };
 #pragma pack(pop)
-  static_assert(sizeof(PeerStaRecMsg) == 128, "PeerStaRecMsg must be 128 bytes");
+  static_assert(sizeof(PeerBaseWtblMsg) == 104, "PeerBaseWtblMsg must be 104 bytes");
 
-  PeerStaRecMsg req{};
+  PeerBaseWtblMsg req{};
   req.bss_idx = 0;
   req.wlan_idx_lo = wcid;
-  req.tlv_num = 4;
+  req.tlv_num = 2;
   req.is_tlv_append = 1;
   req.muar_idx = 0;
 
   req.basic_tag = STA_REC_BASIC;
   req.basic_len = 20;
-  req.conn_type = CONNECTION_IBSS_ADHOC;
+  req.conn_type = CONNECTION_INFRA_STA;
   req.conn_state = CONN_STATE_PORT_SECURE;
   req.qos = 1;
   req.aid = wcid;
   std::memcpy(req.peer_addr, mac, 6);
   req.extra_info = EXTRA_INFO_VER | EXTRA_INFO_NEW;
-
-  req.ht_tag = STA_REC_HT;
-  req.ht_len = 8;
-  req.ht_cap = 0x016fu; /* HT RX LDPC, 40 MHz, SMPS disabled, SGI20/40, RX STBC 1, Max AMSDU 3839B */
-
-  req.vht_tag = STA_REC_VHT;
-  req.vht_len = 16;
-  req.vht_cap = 0x03800130u; /* Max MPDU 3895B, RX LDPC, SGI80, RX STBC 1, Max AMPDU Exp 7 (1 MiB) */
-  req.vht_rx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
-  req.vht_tx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
 
   req.wtbl_tlv_tag = STA_REC_WTBL;
   req.wtbl_tlv_len = 76; /* 4 + 8 + 20 + 12 + 8 + 12 + 12 */
@@ -1546,19 +1700,22 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
 
   req.rx_tag = WTBL_RX;
   req.rx_len = 12;
-  req.rx_rca1 = 1;
+  req.rx_rca1 = 0; /* AP/raw peer: rca1=0, rca2=1, rv=1 (matches mt76 & luobodrop) */
   req.rx_rca2 = 1;
   req.rx_rv = 1;
 
   req.htr_tag = WTBL_HDR_TRANS;
   req.htr_len = 8;
+  req.htr_to_ds = 0;
+  req.htr_from_ds = 1;
   req.htr_no_rx_trans = 1;
 
   req.wht_tag = WTBL_HT;
   req.wht_len = 12;
   req.wht_ht = 1;
   req.wht_ldpc = 1;
-  req.wht_af = 7; /* max(ht_af=3, vht_af=7) for 1 MiB VHT A-MPDU */
+  req.wht_af = 7; /* 1 MiB VHT/HE A-MPDU exponent */
+  req.wht_mm = 7; /* conservative 16 us MPDU density (0x1d >> 2, matches luobodrop) */
 
   req.wvht_tag = WTBL_VHT;
   req.wvht_len = 12;
@@ -1566,55 +1723,184 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
   req.wvht_vht = 1;
 
   if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &req, sizeof(req), true)) {
-    log("WARNING: peer STA_REC_UPDATE failed for wcid=" + std::to_string(wcid) + " peer=" +
-        mac_str(mac));
+    log("WARNING: peer base/WTBL STA_REC_UPDATE failed for wcid=" + std::to_string(wcid) +
+        " peer=" + mac_str(mac));
     return false;
   }
 
-  /* Append Connac2 STA_REC_PHY (OFDM|HT|VHT) + STA_REC_RA + STA_REC_STATE
-   * (80 MHz 2SS) so MT7922 firmware Rate Adaptation (RA) can automatically
-   * select VHT 80 MHz 2SS MCS 0-9 on HW TX BA without assuming unverified HE. */
-  {
-    constexpr size_t kPhyBytes = 12;
-    constexpr size_t kRaBytes = 16;
-    constexpr size_t kStateBytes = 12;
-    uint8_t vht_ra[8 + kPhyBytes + kRaBytes + kStateBytes] = {};
-    vht_ra[0] = 0;    /* bss_idx */
-    vht_ra[1] = wcid; /* wlan_idx_lo */
-    vht_ra[2] = 3;    /* tlv_num */
-    vht_ra[4] = 1;    /* is_tlv_append */
+  /* Call 2 (76 B on 5 GHz, 20 B on 2.4 GHz): STA_REC_PHY + STA_REC_HE + STA_REC_HE_V2
+   * Split from Call 3 so every unified command stays comfortably <= 128 B (matches luobodrop
+   * ProgramSharedHePeer, mcu.c:5506-5567). */
+#pragma pack(push, 1)
+  struct PeerPhyHeMsg {
+    /* sta_req_hdr (8 B) */
+    uint8_t bss_idx;
+    uint8_t wlan_idx_lo;
+    uint16_t tlv_num;
+    uint8_t is_tlv_append;
+    uint8_t muar_idx;
+    uint8_t wlan_idx_hi;
+    uint8_t rsv0;
 
-    auto put_le16 = [](uint8_t *p, uint16_t v) {
-      p[0] = static_cast<uint8_t>(v & 0xffu);
-      p[1] = static_cast<uint8_t>(v >> 8);
-    };
+    /* STA_REC_PHY (12 B, tag 0x15) */
+    uint16_t phy_tag;
+    uint16_t phy_len;
+    uint16_t basic_rate;
+    uint8_t phy_type;
+    uint8_t ampdu;
+    uint8_t rts_policy;
+    uint8_t rcpi;
+    uint8_t max_ampdu_len;
+    uint8_t phy_rsv;
 
-    const bool is_5g = (_channel > 14);
+    /* STA_REC_HE (28 B, tag 0x0e) */
+    uint16_t he_tag;
+    uint16_t he_len;
+    uint32_t he_cap;
+    uint8_t t_frame_dur;
+    uint8_t max_ampdu_exp;
+    uint8_t bw_set;
+    uint8_t device_class;
+    uint8_t dcm_tx_mode;
+    uint8_t dcm_tx_max_nss;
+    uint8_t dcm_rx_mode;
+    uint8_t dcm_rx_max_nss;
+    uint8_t dcm_max_ru;
+    uint8_t punc_pream_rx;
+    uint8_t pkt_ext;
+    uint8_t he_rsv1;
+    uint16_t max_nss_mcs[3];
+    uint8_t he_rsv2[2];
 
-    uint8_t *phy = vht_ra + 8;
-    put_le16(phy, 0x0015u); /* STA_REC_PHY */
-    put_le16(phy + 2, static_cast<uint16_t>(kPhyBytes));
-    put_le16(phy + 4, is_5g ? 0x0540u : 0x0fffu);
-    phy[6] = is_5g ? static_cast<uint8_t>((1u << 3) | (1u << 4) | (1u << 5))
-                   : static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 4)); /* OFDM|HT|VHT */
-    phy[7] = 0x1du; /* HT AMPDU: 16 KiB, 16 us fallback */
+    /* STA_REC_HE_V2 (28 B, tag 0x19) */
+    uint16_t he2_tag;
+    uint16_t he2_len;
+    uint8_t he_mac_cap[6];
+    uint8_t he_phy_cap[11];
+    uint8_t he2_pkt_ext;
+    uint16_t he2_max_nss_mcs[3];
+  };
+#pragma pack(pop)
+  static_assert(sizeof(PeerPhyHeMsg) == 76, "PeerPhyHeMsg must be 76 bytes");
 
-    uint8_t *ra = phy + kPhyBytes;
-    put_le16(ra, 0x0001u); /* STA_REC_RA */
-    put_le16(ra + 2, static_cast<uint16_t>(kRaBytes));
-    put_le16(ra + 4, is_5g ? 0x3fc0u : 0x3fcfu); /* Legacy rates */
-    ra[6] = 0xffu; /* HT 1SS MCS 0-7 */
-    ra[7] = 0xffu; /* HT 2SS MCS 8-15 */
+  PeerPhyHeMsg phy_he{};
+  phy_he.bss_idx = 0;
+  phy_he.wlan_idx_lo = wcid;
+  phy_he.tlv_num = is_5g ? 3u : 1u;
+  phy_he.is_tlv_append = 1;
 
-    uint8_t *st = ra + kRaBytes;
-    put_le16(st, 0x0007u); /* STA_REC_STATE */
-    put_le16(st + 2, static_cast<uint16_t>(kStateBytes));
-    st[8] = 2; /* Associated */
-    st[9] = is_5g ? static_cast<uint8_t>(2u | (1u << 4)) : 0u; /* 80 MHz + 2 VHT streams */
+  phy_he.phy_tag = STA_REC_PHY;
+  phy_he.phy_len = 12;
+  phy_he.basic_rate = is_5g ? 0x0540u : 0x0fffu;
+  /* 5 GHz: OFDM(3)|HT(4)|VHT(5)|HE(6) = 0x78; 2.4 GHz: HR_DSSS(0)|ERP(1)|HT(4) = 0x13 */
+  phy_he.phy_type = is_5g ? 0x78u : 0x13u;
+  phy_he.ampdu = 0x1du; /* HT A-MPDU fallback: factor + 16 us spacing */
 
-    if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, vht_ra, sizeof(vht_ra), true)) {
-      log("WARNING: peer VHT/RA STA_REC_UPDATE failed for wcid=" + std::to_string(wcid));
-    }
+  if (is_5g) {
+    phy_he.he_tag = STA_REC_HE;
+    phy_he.he_len = 28;
+    phy_he.he_cap = (1u << 6) | (1u << 4); /* LDPC + A-MSDU in A-MPDU */
+    phy_he.bw_set = 2u;  /* suppresses 40 MHz rung -> ramps directly to 80 MHz */
+    phy_he.pkt_ext = 2u; /* 16 us nominal packet padding */
+    phy_he.max_nss_mcs[0] = 0xfffau; /* BW80: 2SS MCS 0-11 */
+
+    phy_he.he2_tag = STA_REC_HE_V2;
+    phy_he.he2_len = 28;
+    phy_he.he_mac_cap[4] = 0x40u; /* A-MSDU in A-MPDU (offset +8) */
+    phy_he.he_phy_cap[0] = 0x04u; /* 5 GHz 40/80 MHz (offset +10) */
+    phy_he.he_phy_cap[1] = 0x20u; /* LDPC coding in payload (offset +11) */
+    phy_he.he2_pkt_ext = 2u;      /* 16 us nominal packet padding (offset +21) */
+    phy_he.he2_max_nss_mcs[0] = 0xfffau; /* BW80: 2SS MCS 0-11 (offset +22..23) */
+  }
+
+  const size_t phy_he_len = is_5g ? sizeof(PeerPhyHeMsg) : 20u;
+  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &phy_he, phy_he_len, true)) {
+    log("WARNING: peer PHY/HE STA_REC_UPDATE failed for wcid=" + std::to_string(wcid));
+    return false;
+  }
+
+  /* Call 3 (60 B): STA_REC_HT + STA_REC_VHT + STA_REC_RA + STA_REC_STATE (80 MHz 2SS).
+   * Sent last so Connac2 firmware initializes Rate Adaptation (RA) with full HE/VHT/HT caps
+   * (matches luobodrop ProgramSharedHePeer, mcu.c:5568-5603). */
+#pragma pack(push, 1)
+  struct PeerRatesStateMsg {
+    /* sta_req_hdr (8 B) */
+    uint8_t bss_idx;
+    uint8_t wlan_idx_lo;
+    uint16_t tlv_num;
+    uint8_t is_tlv_append;
+    uint8_t muar_idx;
+    uint8_t wlan_idx_hi;
+    uint8_t rsv0;
+
+    /* STA_REC_HT (8 B, tag 0x09) */
+    uint16_t ht_tag;
+    uint16_t ht_len;
+    uint16_t ht_cap;
+    uint16_t ht_rsv;
+
+    /* STA_REC_VHT (16 B, tag 0x0a) */
+    uint16_t vht_tag;
+    uint16_t vht_len;
+    uint32_t vht_cap;
+    uint16_t vht_rx_mcs_map;
+    uint16_t vht_tx_mcs_map;
+    uint8_t rts_bw_sig;
+    uint8_t vht_rsv[3];
+
+    /* STA_REC_RA (16 B, tag 0x01) */
+    uint16_t ra_tag;
+    uint16_t ra_len;
+    uint16_t supp_rate;
+    uint8_t ht_mcs[4];
+    uint8_t ra_rsv[6];
+
+    /* STA_REC_STATE (12 B, tag 0x07) */
+    uint16_t state_tag;
+    uint16_t state_len;
+    uint32_t state_flags;
+    uint8_t state;
+    uint8_t vht_opmode;
+    uint8_t state_rsv[2];
+  };
+#pragma pack(pop)
+  static_assert(sizeof(PeerRatesStateMsg) == 60, "PeerRatesStateMsg must be 60 bytes");
+
+  PeerRatesStateMsg rates{};
+  rates.bss_idx = 0;
+  rates.wlan_idx_lo = wcid;
+  rates.tlv_num = 4;
+  rates.is_tlv_append = 1;
+
+  rates.ht_tag = STA_REC_HT;
+  rates.ht_len = 8;
+  rates.ht_cap = 0x016fu; /* HT LDPC, 40 MHz, SMPS off, SGI20/40, RX STBC 1 */
+
+  rates.vht_tag = STA_REC_VHT;
+  rates.vht_len = 16;
+  rates.vht_cap = 0x03800130u; /* 3895B MPDU, RX LDPC, SGI80, RX STBC 1, Max AMPDU Exp 7 */
+  rates.vht_rx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
+  rates.vht_tx_mcs_map = 0xfffau; /* 2SS MCS 0-9 */
+
+  rates.ra_tag = STA_REC_RA;
+  rates.ra_len = 16;
+  rates.supp_rate = is_5g ? 0x3fc0u : 0x3fcfu;
+  rates.ht_mcs[0] = 0xffu; /* HT 1SS MCS 0-7 */
+  rates.ht_mcs[1] = 0xffu; /* HT 2SS MCS 8-15 */
+
+  rates.state_tag = STA_REC_STATE;
+  rates.state_len = 12;
+  rates.state = 2; /* Associated */
+  const uint8_t bw_code = (_width_mhz == 80) ? 2u : ((_width_mhz == 40) ? 1u : 0u);
+  rates.vht_opmode = is_5g ? static_cast<uint8_t>(bw_code | (1u << 4)) : 0u; /* BW + 2SS */
+
+  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &rates, sizeof(rates), true)) {
+    log("WARNING: peer HT/VHT/RA/STATE STA_REC_UPDATE failed for wcid=" + std::to_string(wcid));
+    return false;
+  }
+
+  if (_verbose) {
+    log("programmed HE80 2SS peer wcid=" + std::to_string(wcid) + " " + format_wtbl_snapshot(wcid));
   }
   return true;
 }
@@ -1901,7 +2187,8 @@ bool MtkDevice::mcu_set_tx_ba(uint8_t wcid, const uint8_t mac[6], uint8_t tid, u
   log(std::string(enable ? "HW TX BA enabled" : "HW TX BA disabled") + " wcid=" +
       std::to_string(wcid) + " peer=" + mac_str(mac) + " tid=" + std::to_string(tid) +
       " ssn=" + std::to_string(ssn) + " win=" + std::to_string(winsize) +
-      " amsdu=" + std::to_string(amsdu ? 1 : 0));
+      " amsdu=" + std::to_string(amsdu ? 1 : 0) +
+      ((_verbose && enable) ? (" " + format_wtbl_snapshot(wcid)) : ""));
   return true;
 }
 
@@ -1959,7 +2246,7 @@ void MtkDevice::snoop_rx_ba(const uint8_t *frame, size_t len) {
     const uint16_t params = read_le16(body + 5);
     const uint8_t tid = static_cast<uint8_t>((params >> 2) & 0x0fu);
     const uint16_t raw_win = static_cast<uint16_t>((params >> 6) & 0x03ffu);
-    const uint16_t winsize = std::clamp<uint16_t>(raw_win, 1u, 64u);
+    const uint16_t winsize = (raw_win == 0u || raw_win > 64u) ? 64u : raw_win;
 
     uint16_t ssn = 0;
     bool amsdu = (params & 1u) != 0;
@@ -2044,7 +2331,7 @@ void MtkDevice::snoop_tx_ba(const uint8_t *frame, size_t len) {
     const uint16_t params = read_le16(body + 5);
     const uint8_t tid = static_cast<uint8_t>((params >> 2) & 0x0fu);
     const uint16_t raw_win = static_cast<uint16_t>((params >> 6) & 0x03ffu);
-    const uint16_t winsize = std::clamp<uint16_t>(raw_win, 1u, 64u);
+    const uint16_t winsize = (raw_win == 0u || raw_win > 64u) ? 64u : raw_win;
 
     uint16_t ssn = 0;
     bool amsdu = (params & 1u) != 0;
@@ -2078,6 +2365,100 @@ void MtkDevice::snoop_tx_ba(const uint8_t *frame, size_t len) {
 }
 
 /* --------------------------------------------------------------------------
+ * TX_FREE / TXS Event Handling, Token Reaper & LWTBL Telemetry
+ * -------------------------------------------------------------------------- */
+void MtkDevice::parse_tx_free(const uint8_t *buf, size_t len) {
+  if (len < 8) return;
+  const uint32_t word0 = read_le32(buf);
+  const size_t total_len = std::min(len, static_cast<size_t>(field_get(MT_RXD0_LENGTH, word0)));
+  if (total_len < 8) return;
+
+  uint32_t remaining = field_get(MT_TX_FREE_MSDU_CNT, word0);
+  for (size_t off = 8; remaining != 0 && off + 4 <= total_len; off += 4) {
+    const uint32_t info = read_le32(buf + off);
+    if (info & MT_TX_FREE_PAIR) continue; /* WLAN_ID/QID pair header */
+    --remaining;
+    const uint16_t token = static_cast<uint16_t>(field_get(MT_TX_FREE_TOKEN, info));
+    const uint8_t status = static_cast<uint8_t>(field_get(MT_TX_FREE_STATUS, info));
+    if (token >= kTxBaTokenBase && token < kTxBaTokenBase + kTxBaTokenSlots) {
+      const size_t slot = static_cast<size_t>(token - kTxBaTokenBase);
+      if (_tx_ba_tokens[slot].in_flight) {
+        _tx_ba_tokens[slot].in_flight = false;
+        if (_tx_ba_in_flight > 0) --_tx_ba_in_flight;
+        _stat_tx_free++;
+        if (status != 0u) _stat_tx_free_err++;
+      }
+    }
+  }
+}
+
+void MtkDevice::parse_txs(const uint8_t *buf, size_t len) {
+  if (len < 8 + 32) return;
+  const uint32_t word0 = read_le32(buf);
+  const size_t total_len = std::min(len, static_cast<size_t>(field_get(MT_RXD0_LENGTH, word0)));
+  if (total_len < 8 + 32) return;
+
+  for (size_t off = 8; off + 32 <= total_len; off += 32) {
+    const uint8_t *entry = buf + off;
+    const uint32_t w0 = read_le32(entry);
+    const uint32_t fmt = (w0 >> 23) & 3u;
+    if (fmt > 1u) continue;
+    const uint16_t rate_code = static_cast<uint16_t>(w0 & 0x3fffu);
+    const uint8_t mode = static_cast<uint8_t>((rate_code >> 6) & 0xfu);
+    const uint8_t bw = static_cast<uint8_t>((w0 >> 29) & 3u);
+    const bool ampdu = ((w0 >> 25) & 1u) != 0;
+    const uint8_t ack_err = static_cast<uint8_t>((w0 >> 16) & 7u);
+
+    _stat_txs_total++;
+    if (mode == MT_PHY_TYPE_HE_SU && bw == 2u) _stat_txs_he80++;
+    if (ampdu) _stat_txs_ampdu++;
+    if (ack_err != 0u) _stat_txs_err++;
+    _stat_last_txs_rate = rate_code;
+    _stat_last_txs_bw = bw;
+  }
+}
+
+bool MtkDevice::handle_tx_event(const uint8_t *buf, size_t len) {
+  if (len < 4) return false;
+  const uint32_t pkt_type = field_get(MT_RXD0_PKT_TYPE, read_le32(buf));
+  if (pkt_type == PKT_TYPE_TXRX_NOTIFY) {
+    parse_tx_free(buf, len);
+    return true;
+  }
+  if (pkt_type == PKT_TYPE_TXS) {
+    parse_txs(buf, len);
+    return true;
+  }
+  return false;
+}
+
+void MtkDevice::reap_tx_tokens(uint64_t now) {
+  if (_tx_ba_in_flight == 0) return;
+  for (auto &slot : _tx_ba_tokens) {
+    if (slot.in_flight && now >= slot.submitted_ms &&
+        (now - slot.submitted_ms) >= kTxTokenTimeoutMs) {
+      slot.in_flight = false;
+      if (_tx_ba_in_flight > 0) --_tx_ba_in_flight;
+      _stat_tx_tok_timeout++;
+    }
+  }
+}
+
+std::string MtkDevice::format_wtbl_snapshot(uint8_t wcid) {
+  const uint32_t base = MT_WTBL_LMAC_OFFS + static_cast<uint32_t>(wcid) * MT_WTBL_LMAC_STRIDE;
+  const uint32_t dw2 = rr(base + 2u * 4u);
+  const uint32_t dw5 = rr(base + 5u * 4u);
+  const uint32_t dw6 = rr(base + 6u * 4u);
+  const uint32_t dw9 = rr(base + 9u * 4u);
+  const uint32_t dw10 = rr(base + 10u * 4u);
+  char buf[160];
+  std::snprintf(buf, sizeof(buf),
+                "wtbl[%u]={dw2=0x%08x,dw5=0x%08x,dw6=0x%08x,dw9=0x%08x,dw10=0x%08x}", wcid, dw2,
+                dw5, dw6, dw9, dw10);
+  return buf;
+}
+
+/* --------------------------------------------------------------------------
  * Raw 802.11 TX & RX Data Path
  * -------------------------------------------------------------------------- */
 bool MtkDevice::transmit(const uint8_t *frame, size_t len, unsigned rate_mbps, bool kick) {
@@ -2095,20 +2476,11 @@ void MtkDevice::kick_tx() {
 }
 
 bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &params, bool kick) {
-  if (!_dma_running || !frame || len < 16 || len > DmaPool32::kPageBytes) return false;
+  if (!_dma_running || !frame || len < 16 || len > MT_TXD_LEN_MASK || len > DmaPool32::kPageBytes)
+    return false;
 
   /* Configure hardware RX Block Ack before transmitting ADDBA Response / DELBA. */
   snoop_tx_ba(frame, len);
-
-  tx_ring_reclaim(_tx_data);
-  const uint32_t next = (_tx_data.head + 1) % _tx_data.count;
-  if (next == _tx_data.tail) {
-    _stat_tx_full++;
-    return false;
-  }
-
-  const uint32_t idx = _tx_data.head;
-  std::memcpy(_tx_data.bufs[idx].va, frame, len);
 
   const uint16_t fc = static_cast<uint16_t>(frame[0] | (frame[1] << 8));
   const uint16_t sc = static_cast<uint16_t>(frame[22] | (frame[23] << 8));
@@ -2130,6 +2502,68 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
     }
   }
 
+  /* Enforce 64-token hardware TX_FREE flow control on TX BA bursts (non-BA control/MIF/action
+   * frames bypass this cap so they never starve behind data bursts). */
+  size_t ba_slot = kTxBaTokenSlots;
+  if (use_tx_ba) {
+    if (_tx_ba_in_flight >= kTxBaTokenSlots) {
+      reap_tx_tokens(now_ms());
+    }
+    if (_tx_ba_in_flight >= kTxBaTokenSlots) {
+      _stat_tx_tok_full++;
+      _stat_tx_full++;
+      return false;
+    }
+    for (size_t k = 0; k < kTxBaTokenSlots; k++) {
+      const size_t cand = (_tx_ba_next_slot + k) % kTxBaTokenSlots;
+      if (!_tx_ba_tokens[cand].in_flight) {
+        ba_slot = cand;
+        _tx_ba_next_slot = (cand + 1u) % kTxBaTokenSlots;
+        break;
+      }
+    }
+    if (ba_slot >= kTxBaTokenSlots) {
+      _stat_tx_tok_full++;
+      _stat_tx_full++;
+      return false;
+    }
+  }
+
+  tx_ring_reclaim(_tx_data);
+  const uint32_t next = (_tx_data.head + 1) % _tx_data.count;
+  if (next == _tx_data.tail) {
+    _stat_tx_full++;
+    return false;
+  }
+
+  uint16_t token = 0;
+  uint8_t pid = 0;
+  if (use_tx_ba) {
+    token = static_cast<uint16_t>(kTxBaTokenBase + ba_slot);
+    pid = static_cast<uint8_t>(kTxBaPidBase + ba_slot);
+    auto &s = _tx_ba_tokens[ba_slot];
+    s.in_flight = true;
+    s.submitted_ms = now_ms();
+    s.seq = static_cast<uint16_t>((sc >> 4) & 0xfffu);
+    s.wcid = static_cast<uint8_t>(wlan_idx);
+    _tx_ba_in_flight++;
+    if (_tx_ba_in_flight > _stat_tx_peak_inflight) {
+      _stat_tx_peak_inflight = static_cast<uint32_t>(_tx_ba_in_flight);
+    }
+  } else {
+    /* Non-BA rolling token in [128..8191], disjoint from BA tokens [64..127]. */
+    if (_tx_token < 128u || _tx_token >= 8191u) {
+      _tx_token = 128u;
+    } else {
+      _tx_token++;
+    }
+    token = _tx_token;
+  }
+
+  const uint32_t idx = _tx_data.head;
+  const DmaBuf &payload_buf = use_tx_ba ? _tx_ba_bufs[ba_slot] : _tx_data.bufs[idx];
+  std::memcpy(payload_buf.va, frame, len);
+
   auto *txwi = reinterpret_cast<uint32_t *>(_tx_data.txwi[idx].va);
   std::memset(txwi, 0, MT_TXD_SIZE + sizeof(MtkHwTxp));
 
@@ -2143,17 +2577,19 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
             field_prep(MT_TXD1_TID, tid) |
             field_prep(MT_TXD1_HDR_FORMAT, MT_HDR_FORMAT_802_11) |
             field_prep(MT_TXD1_HDR_INFO, static_cast<uint32_t>(hdr_len / 2));
-  /* When HW TX BlockAck (A-MPDU) is active on a peer WCID, clear FIX_RATE and
-   * leave TXD6=0 so MT7922 firmware Rate Adaptation (RA) dynamically picks
-   * HE (Wi-Fi 6) / VHT 80 MHz 2SS MCS 0-11 without stalling on fixed-rate drops. */
+  /* When HW TX BlockAck (A-MPDU) is active on a peer WCID, clear FIX_RATE | HTC_VLD
+   * and leave TXD6=0 so MT7922 firmware Rate Adaptation (RA) ramps to HE80 2SS MCS 9-11. */
   txwi[2] = field_prep(MT_TXD2_FRAME_TYPE, fc_type) |
             field_prep(MT_TXD2_SUB_TYPE, fc_stype) |
             field_prep(MT_TXD2_MULTICAST, multicast ? 1u : 0u) |
             (use_tx_ba ? 0u : (MT_TXD2_FIX_RATE | MT_TXD2_HTC_VLD));
-  txwi[3] = field_prep(MT_TXD3_REM_TX_COUNT, no_ack ? 1u : 7u) |
+  txwi[3] = field_prep(MT_TXD3_REM_TX_COUNT, no_ack ? 1u : (use_tx_ba ? 15u : 7u)) |
             (use_tx_ba ? 0u : MT_TXD3_BA_DISABLE) | MT_TXD3_SN_VALID |
             field_prep(MT_TXD3_SEQ, (sc >> 4) & 0xfffu) |
             (no_ack ? MT_TXD3_NO_ACK : 0u);
+  if (use_tx_ba) {
+    txwi[5] = MT_TXD5_TX_STATUS_HOST | field_prep(MT_TXD5_PID, pid);
+  }
   if (!use_tx_ba) {
     if (params.is_vht) {
       txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
@@ -2170,14 +2606,15 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
                 field_prep(MT_TXD6_TX_RATE, ofdm_rate_val(params.rate_mbps));
     }
   }
+  /* Leave SPE_IDX=0 on RA-controlled TX BA frames so firmware picks 1SS/2SS dynamically;
+   * fixed-rate frames use SPE_IDX=24 (2-chain mask 0x3, matching luobodrop mcu.c:5429). */
   txwi[7] = field_prep(MT_TXD7_TYPE, fc_type) |
             field_prep(MT_TXD7_SUB_TYPE, fc_stype) |
-            field_prep(MT_TXD7_SPE_IDX, 24u);
+            field_prep(MT_TXD7_SPE_IDX, use_tx_ba ? 0u : 24u);
 
   auto *txp = reinterpret_cast<MtkHwTxp *>(_tx_data.txwi[idx].va + MT_TXD_SIZE);
-  _tx_token = (_tx_token + 1) & 0x1fffu;
-  txp->msdu_id[0] = static_cast<uint16_t>(_tx_token | MT_MSDU_ID_VALID);
-  txp->ptr[0].buf0 = _tx_data.bufs[idx].pa;
+  txp->msdu_id[0] = static_cast<uint16_t>(token | MT_MSDU_ID_VALID);
+  txp->ptr[0].buf0 = payload_buf.pa;
   txp->ptr[0].len0 = static_cast<uint16_t>((len & MT_TXD_LEN_MASK) | MT_TXD_LEN_LAST);
 
   MtkDesc *d = _tx_data.descs();
@@ -2218,6 +2655,7 @@ bool MtkDevice::parse_rx_packet(const uint8_t *buf, size_t len, RxFrame &out) {
   if (rxd1 & MT_RXD1_NORMAL_FCS_ERR) return false;
   if (rxd2 & (MT_RXD2_NORMAL_AMSDU_ERR | MT_RXD2_NORMAL_MAX_LEN_ERROR | MT_RXD2_NORMAL_HDR_TRANS))
     return false;
+  if ((rxd1 & MT_RXD1_NORMAL_GROUP_5) && !(rxd1 & MT_RXD1_NORMAL_GROUP_3)) return false;
 
   const uint32_t total_len = field_get(MT_RXD0_LENGTH, rxd0);
   if (total_len > len) return false;
@@ -2231,6 +2669,7 @@ bool MtkDevice::parse_rx_packet(const uint8_t *buf, size_t len, RxFrame &out) {
   if (rxd1 & MT_RXD1_NORMAL_GROUP_3) {
     if (ofs + 8 > total_len) return false;
     const auto *rxv = reinterpret_cast<const uint32_t *>(buf + ofs);
+    const uint32_t phy = rxv[0];
     uint32_t v1 = rxv[1];
     ofs += 2 * 4;
     if (rxd1 & MT_RXD1_NORMAL_GROUP_5) {
@@ -2240,27 +2679,126 @@ bool MtkDevice::parse_rx_packet(const uint8_t *buf, size_t len, RxFrame &out) {
     }
     const int rcpi0 = static_cast<int>(field_get(MT_PRXV_RCPI0, v1));
     if (rcpi0 > 0) dbm = static_cast<int8_t>((rcpi0 - 220) / 2);
+
+    const uint8_t rx_mode = static_cast<uint8_t>(field_get(MT_PRXV_TX_MODE, phy));
+    const uint8_t rx_bw = static_cast<uint8_t>(field_get(MT_PRXV_FRAME_MODE, phy));
+    const uint8_t rx_mcs = static_cast<uint8_t>(field_get(MT_PRXV_TX_RATE, phy));
+    if (rx_mode == MT_PHY_TYPE_HE_SU && rx_bw == 2u) _stat_rx_he80++;
+    else if (rx_mode == MT_PHY_TYPE_VHT && rx_bw == 2u) _stat_rx_vht80++;
+    if (rx_mode >= MT_PHY_TYPE_HT) {
+      _stat_last_rx_mode = rx_mode;
+      _stat_last_rx_bw = rx_bw;
+      _stat_last_rx_mcs = rx_mcs;
+    }
   }
 
   const uint32_t remove_pad = field_get(MT_RXD2_NORMAL_HDR_OFFSET, rxd2);
   ofs += 2 * remove_pad;
   if (ofs >= total_len) return false;
 
-  out.data = buf + ofs;
-  out.len = total_len - ofs;
+  const uint8_t *frame_ptr = buf + ofs;
+  const size_t frame_len = total_len - ofs;
+  if (frame_len < 16) return false;
+
+  uint8_t rx_ch = static_cast<uint8_t>(field_get(MT_RXD3_NORMAL_CH_FREQ, rxd3));
+  if (rx_ch == 0) rx_ch = _channel;
+
+  /* mac_init() clears MT_MDP_DCR0_DAMSDU_EN so normal and multi-subframe 802.11 A-MSDUs
+   * arrive intact with PF_MODE == 0 (reassembled across WFDMA descriptors if >4 KiB).
+   * If hardware/firmware delivers Connac2 split A-MSDU records (rxd[4] bits 1:0:
+   * 3=FIRST, 2=MID, 1=LAST, with 2 padding bytes after the MAC header), reassemble them
+   * into a single standard 802.11 A-MSDU QoS Data frame (matching luobodrop mcu.c:2232). */
+  const uint8_t amsdu_part = static_cast<uint8_t>(field_get(MT_RXD4_NORMAL_PF_MODE, rxd[4]));
+  if (amsdu_part != 0u) {
+    _stat_rx_split_amsdu++;
+    if (frame_len < 28 || (frame_ptr[0] & 0xfcu) != 0x88u) {
+      _split_amsdu.active = false;
+      return false;
+    }
+    const uint16_t fc = read_le16(frame_ptr);
+    const size_t hdr_len = ieee80211_hdrlen(fc);
+    if (frame_len < hdr_len + 2u + 14u) {
+      _split_amsdu.active = false;
+      return false;
+    }
+    const uint8_t *sub = frame_ptr + hdr_len + 2u;
+    const size_t sub_avail = frame_len - (hdr_len + 2u);
+    const size_t msdu_len = (static_cast<size_t>(sub[12]) << 8) | static_cast<size_t>(sub[13]);
+    const size_t sf_bytes = 14u + msdu_len;
+    if (msdu_len == 0u || sf_bytes > sub_avail) {
+      _split_amsdu.active = false;
+      return false;
+    }
+    const uint16_t seq = static_cast<uint16_t>((read_le16(frame_ptr + 22) >> 4) & 0x0fffu);
+    const uint8_t tid = static_cast<uint8_t>(frame_ptr[24] & 0x0fu);
+    constexpr size_t kMaxReassembledAmsdu = 12288;
+    if (amsdu_part == 3u) { /* CONNAC2_AMSDU_FIRST */
+      if (hdr_len + sf_bytes > kMaxReassembledAmsdu) {
+        _split_amsdu.active = false;
+        return false;
+      }
+      _split_amsdu.active = true;
+      _split_amsdu.ts_ms = now_ms();
+      _split_amsdu.seq = seq;
+      _split_amsdu.tid = tid;
+      std::memcpy(_split_amsdu.sa.data(), frame_ptr + 10, 6);
+      _split_amsdu.hdr_len = hdr_len;
+      _split_amsdu.buf.clear();
+      _split_amsdu.buf.insert(_split_amsdu.buf.end(), frame_ptr, frame_ptr + hdr_len);
+      _split_amsdu.buf[24] |= 0x80u; /* A-MSDU present */
+      _split_amsdu.buf.insert(_split_amsdu.buf.end(), sub, sub + sf_bytes);
+      return false;
+    }
+    if (!_split_amsdu.active || _split_amsdu.seq != seq || _split_amsdu.tid != tid ||
+        std::memcmp(_split_amsdu.sa.data(), frame_ptr + 10, 6) != 0) {
+      _split_amsdu.active = false;
+      return false;
+    }
+    const size_t body_len = _split_amsdu.buf.size() - _split_amsdu.hdr_len;
+    const size_t pad = (4u - (body_len & 3u)) & 3u;
+    if (_split_amsdu.buf.size() + pad + sf_bytes > kMaxReassembledAmsdu) {
+      _split_amsdu.active = false;
+      return false;
+    }
+    if (pad != 0u) _split_amsdu.buf.insert(_split_amsdu.buf.end(), pad, 0u);
+    _split_amsdu.buf.insert(_split_amsdu.buf.end(), sub, sub + sf_bytes);
+    if (amsdu_part == 1u) { /* CONNAC2_AMSDU_LAST */
+      _split_amsdu.active = false;
+      _stat_rx_amsdu++;
+      if (_split_amsdu.buf.size() > _stat_rx_max_len) {
+        _stat_rx_max_len = static_cast<uint32_t>(_split_amsdu.buf.size());
+      }
+      out.data = _split_amsdu.buf.data();
+      out.len = _split_amsdu.buf.size();
+      out.dbm = dbm;
+      out.channel = rx_ch;
+      return true;
+    }
+    return false; /* CONNAC2_AMSDU_MID */
+  }
+
+  if (frame_len >= 26 && (frame_ptr[0] & 0xfcu) == 0x88u && (frame_ptr[24] & 0x80u) != 0u) {
+    _stat_rx_amsdu++;
+  }
+  if (frame_len > _stat_rx_max_len) {
+    _stat_rx_max_len = static_cast<uint32_t>(frame_len);
+  }
+
+  out.data = frame_ptr;
+  out.len = frame_len;
   out.dbm = dbm;
-  out.channel = static_cast<uint8_t>(field_get(MT_RXD3_NORMAL_CH_FREQ, rxd3));
-  if (out.channel == 0) out.channel = _channel;
-  return out.len >= 16;
+  out.channel = rx_ch;
+  return true;
 }
 
 size_t MtkDevice::poll(const RxHandler &on_rx) {
   if (!_dma_running) return 0;
 
-  /* Drain async MCU events on ring 0 and reclaim completed TX descriptors. */
+  /* Drain async MCU events on ring 0 (including any TX_FREE / TXS) and reclaim TX descriptors. */
   {
     int mcu_drained = 0;
     while (rx_ring_pop(_rx_mcu, _rx_pkt_buf, false)) {
+      (void)handle_tx_event(_rx_pkt_buf.data(), _rx_pkt_buf.size());
       mcu_drained++;
     }
     if (mcu_drained > 0) rx_ring_commit(_rx_mcu);
@@ -2277,6 +2815,9 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
         rx_ring_commit(ring);
         uncommited = 0;
       }
+      if (handle_tx_event(_rx_pkt_buf.data(), _rx_pkt_buf.size())) {
+        continue;
+      }
       RxFrame f;
       if (parse_rx_packet(_rx_pkt_buf.data(), _rx_pkt_buf.size(), f)) {
         _stat_rx_ok++;
@@ -2289,19 +2830,55 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
     }
     if (uncommited > 0) rx_ring_commit(ring);
   };
-  /* MT7921/MT7922 delivers 802.11 frames on both RX ring 2 (data) and ring 4 (MCU/mgmt). */
+  /* MT7921/MT7922 delivers 802.11 frames, TX_FREE, and TXS across RX ring 2 (data) and ring 4 (MCU/WA). */
   drain_rx(_rx_data);
   drain_rx(_rx_mcu_wa);
 
+  const uint64_t now = now_ms();
+  reap_tx_tokens(now);
+  if (_split_amsdu.active && now >= _split_amsdu.ts_ms && (now - _split_amsdu.ts_ms) > 100u) {
+    _split_amsdu.active = false;
+  }
+
   if (_verbose) {
-    const uint64_t now = now_ms();
     if (_stat_last_ms == 0) {
       _stat_last_ms = now;
     } else if (now - _stat_last_ms >= 3000) {
       _stat_last_ms = now;
+      std::string extra;
+      if (_stat_txs_total > 0) {
+        const uint8_t m = static_cast<uint8_t>((_stat_last_txs_rate >> 6) & 0xfu);
+        const uint8_t nss = static_cast<uint8_t>(((_stat_last_txs_rate >> 10) & 0x7u) + 1u);
+        const uint8_t mcs = static_cast<uint8_t>(_stat_last_txs_rate & 0x3fu);
+        char tbuf[128];
+        std::snprintf(tbuf, sizeof(tbuf), " txs=%u(he80=%u,ampdu=%u,err=%u,last=%s/%uM/%uSS/M%u)",
+                      _stat_txs_total, _stat_txs_he80, _stat_txs_ampdu, _stat_txs_err,
+                      phy_mode_name(m), bw_mhz_from_code(_stat_last_txs_bw), nss, mcs);
+        extra += tbuf;
+      }
+      if (_stat_rx_he80 > 0 || _stat_rx_vht80 > 0 || _stat_rx_amsdu > 0 ||
+          _stat_rx_reassembled > 0 || _stat_rx_split_amsdu > 0 || _stat_last_rx_mode > 0) {
+        char rbuf[160];
+        std::snprintf(rbuf, sizeof(rbuf),
+                      " rxphy(he80=%u,vht80=%u,amsdu=%u,reasm=%u,split=%u,maxlen=%u,last=%s/%uM/M%u)",
+                      _stat_rx_he80, _stat_rx_vht80, _stat_rx_amsdu, _stat_rx_reassembled,
+                      _stat_rx_split_amsdu, _stat_rx_max_len, phy_mode_name(_stat_last_rx_mode),
+                      bw_mhz_from_code(_stat_last_rx_bw), _stat_last_rx_mcs);
+        extra += rbuf;
+      }
+      for (uint8_t wcid = 1; wcid < MT792X_WTBL_RESERVED; wcid++) {
+        if (_peers[wcid].in_use) {
+          extra += " " + format_wtbl_snapshot(wcid);
+          break;
+        }
+      }
       log("hw: tx=" + std::to_string(_stat_tx_ok) + "(ba=" + std::to_string(_stat_tx_ba) +
-          ",full=" + std::to_string(_stat_tx_full) + ") rx=" + std::to_string(_stat_rx_ok) +
-          "(non80211=" + std::to_string(_stat_rx_non80211) + ") txd=" +
+          ",full=" + std::to_string(_stat_tx_full) + ",tok=" + std::to_string(_tx_ba_in_flight) +
+          "/" + std::to_string(_stat_tx_peak_inflight) + ",free=" + std::to_string(_stat_tx_free) +
+          ",ferr=" + std::to_string(_stat_tx_free_err) + ",to=" +
+          std::to_string(_stat_tx_tok_timeout) + ",tbusy=" + std::to_string(_stat_tx_tok_full) +
+          ") rx=" + std::to_string(_stat_rx_ok) + "(non80211=" +
+          std::to_string(_stat_rx_non80211) + ") txd=" +
           std::to_string(rr(_tx_data.reg_base + 0x8)) + "/" +
           std::to_string(rr(_tx_data.reg_base + 0xc)) + " rxd=" +
           std::to_string(rr(_rx_data.reg_base + 0x8)) + "/" +
@@ -2309,7 +2886,7 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
           std::to_string(rr(_rx_mcu_wa.reg_base + 0x8)) + "/" +
           std::to_string(rr(_rx_mcu_wa.reg_base + 0xc)) + " mib_tx=" +
           std::to_string(rr(0x820ed054u) & 0xffffffu) + " mib_rx=" +
-          std::to_string(rr(0x820ed058u) & 0xffffffu));
+          std::to_string(rr(0x820ed058u) & 0xffffffu) + extra);
     }
   }
   return count;
@@ -2336,6 +2913,18 @@ void MtkDevice::close() {
   _dma_running = false;
   _tx_pending_kick = false;
   _fw_loaded = false;
+  _mac_set = false;
+  _tx_ba_tokens.fill(TxTokenSlot{});
+  _tx_ba_in_flight = 0;
+  _tx_ba_next_slot = 0;
+  _rx_mcu.rx_frag.clear();
+  _rx_mcu.rx_discard = false;
+  _rx_mcu_wa.rx_frag.clear();
+  _rx_mcu_wa.rx_discard = false;
+  _rx_data.rx_frag.clear();
+  _rx_data.rx_discard = false;
+  _split_amsdu.active = false;
+  _split_amsdu.buf.clear();
   _peers.fill(PeerEntry{});
   _pending_addba.fill(PendingAddba{});
   _pending_tx_addba.fill(PendingAddba{});

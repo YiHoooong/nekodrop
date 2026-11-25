@@ -50,6 +50,8 @@ struct Ring {
   DmaBuf desc_buf;       /* array of `count` MtkDesc */
   std::vector<DmaBuf> bufs; /* per-slot 4 KiB payload buffer */
   std::vector<DmaBuf> txwi; /* per-slot 64-byte TXD+TXP buffer (TX data only) */
+  std::vector<uint8_t> rx_frag; /* multi-descriptor RX reassembly buffer (>4 KiB A-MSDU) */
+  bool rx_discard = false;      /* discarding oversized multi-descriptor continuation */
 
   MtkDesc *descs() const { return reinterpret_cast<MtkDesc *>(desc_buf.va); }
 };
@@ -149,7 +151,13 @@ private:
   bool mac_init(std::string &error);
   bool mcu_set_eeprom();
   bool mcu_set_chan_cmd(uint8_t ext_cid, uint8_t ch, unsigned width_mhz);
+  bool mcu_update_bss_basic_and_rlm(uint8_t ch, unsigned width_mhz);
   bool parse_rx_packet(const uint8_t *buf, size_t len, RxFrame &out);
+  bool handle_tx_event(const uint8_t *buf, size_t len);
+  void parse_tx_free(const uint8_t *buf, size_t len);
+  void parse_txs(const uint8_t *buf, size_t len);
+  void reap_tx_tokens(uint64_t now);
+  std::string format_wtbl_snapshot(uint8_t wcid);
 
   int find_peer_wcid(const uint8_t mac[6]);
   int get_or_add_peer_wcid(const uint8_t mac[6]);
@@ -163,6 +171,17 @@ private:
 
   void log(const std::string &msg);
 
+  static constexpr uint16_t kTxBaTokenBase = 64u;
+  static constexpr size_t kTxBaTokenSlots = 64u;
+  static constexpr uint8_t kTxBaPidBase = 128u;
+  static constexpr uint64_t kTxTokenTimeoutMs = 1000u;
+
+  struct TxTokenSlot {
+    bool in_flight = false;
+    uint64_t submitted_ms = 0;
+    uint16_t seq = 0;
+    uint8_t wcid = 0;
+  };
   struct PeerEntry {
     bool in_use = false;
     std::array<uint8_t, 6> mac{};
@@ -187,11 +206,12 @@ private:
   uint32_t _hw_rev = 0;
   uint32_t _l1_base = 0xffffffffu;
   uint8_t _mcu_seq = 0;
-  uint16_t _tx_token = 0;
+  uint16_t _tx_token = 128u; /* non-BA rolling token [128..8191]; BA uses [64..127] */
 
   uint8_t _channel = 149;
   unsigned _width_mhz = 80;
   std::array<uint8_t, 6> _mac{};
+  bool _mac_set = false;
   bool _verbose = false;
   bool _dma_running = false;
   bool _tx_pending_kick = false;
@@ -205,17 +225,53 @@ private:
   Ring _rx_mcu_wa;
   Ring _rx_data;
 
+  std::array<TxTokenSlot, kTxBaTokenSlots> _tx_ba_tokens{};
+  std::array<DmaBuf, kTxBaTokenSlots> _tx_ba_bufs{}; /* dedicated per-token DMA payload pages */
+  size_t _tx_ba_in_flight = 0;
+  size_t _tx_ba_next_slot = 0;
+
+  struct SplitAmsduState {
+    bool active = false;
+    uint64_t ts_ms = 0;
+    uint16_t seq = 0;
+    uint8_t tid = 0;
+    std::array<uint8_t, 6> sa{};
+    size_t hdr_len = 0;
+    std::vector<uint8_t> buf;
+  };
+
   std::array<PeerEntry, MT792X_WTBL_RESERVED> _peers{}; /* slots 1..18 */
   std::array<PendingAddba, 32> _pending_addba{};
   std::array<PendingAddba, 32> _pending_tx_addba{};
   std::vector<uint8_t> _rx_pkt_buf;
+  SplitAmsduState _split_amsdu{};
 
   uint64_t _stat_last_ms = 0;
   uint32_t _stat_tx_ok = 0;
   uint32_t _stat_tx_ba = 0;
   uint32_t _stat_tx_full = 0;
+  uint32_t _stat_tx_tok_full = 0;
+  uint32_t _stat_tx_free = 0;
+  uint32_t _stat_tx_free_err = 0;
+  uint32_t _stat_tx_tok_timeout = 0;
+  uint32_t _stat_tx_peak_inflight = 0;
+  uint32_t _stat_txs_total = 0;
+  uint32_t _stat_txs_he80 = 0;
+  uint32_t _stat_txs_ampdu = 0;
+  uint32_t _stat_txs_err = 0;
+  uint16_t _stat_last_txs_rate = 0;
+  uint8_t _stat_last_txs_bw = 0;
   uint32_t _stat_rx_ok = 0;
   uint32_t _stat_rx_non80211 = 0;
+  uint32_t _stat_rx_amsdu = 0;
+  uint32_t _stat_rx_reassembled = 0;
+  uint32_t _stat_rx_split_amsdu = 0;
+  uint32_t _stat_rx_max_len = 0;
+  uint32_t _stat_rx_he80 = 0;
+  uint32_t _stat_rx_vht80 = 0;
+  uint8_t _stat_last_rx_mode = 0;
+  uint8_t _stat_last_rx_bw = 0;
+  uint8_t _stat_last_rx_mcs = 0;
 };
 
 } // namespace mtk
