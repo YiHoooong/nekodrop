@@ -209,6 +209,13 @@ private:
   std::array<PendingAddba, 32> _pending_addba{};
   std::array<PendingAddba, 32> _pending_tx_addba{};
   std::vector<uint8_t> _rx_pkt_buf;
+
+  uint64_t _stat_last_ms = 0;
+  uint32_t _stat_tx_ok = 0;
+  uint32_t _stat_tx_ba = 0;
+  uint32_t _stat_tx_full = 0;
+  uint32_t _stat_rx_ok = 0;
+  uint32_t _stat_rx_non80211 = 0;
 };
 
 } // namespace mtk

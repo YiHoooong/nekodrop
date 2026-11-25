@@ -1570,6 +1570,52 @@ bool MtkDevice::mcu_register_peer(uint8_t wcid, const uint8_t mac[6]) {
         mac_str(mac));
     return false;
   }
+
+  /* Append Connac2 STA_REC_PHY (OFDM|HT|VHT) + STA_REC_RA + STA_REC_STATE
+   * (80 MHz 2SS) so MT7922 firmware Rate Adaptation (RA) can automatically
+   * select VHT 80 MHz 2SS MCS 0-9 on HW TX BA without assuming unverified HE. */
+  {
+    constexpr size_t kPhyBytes = 12;
+    constexpr size_t kRaBytes = 16;
+    constexpr size_t kStateBytes = 12;
+    uint8_t vht_ra[8 + kPhyBytes + kRaBytes + kStateBytes] = {};
+    vht_ra[0] = 0;    /* bss_idx */
+    vht_ra[1] = wcid; /* wlan_idx_lo */
+    vht_ra[2] = 3;    /* tlv_num */
+    vht_ra[4] = 1;    /* is_tlv_append */
+
+    auto put_le16 = [](uint8_t *p, uint16_t v) {
+      p[0] = static_cast<uint8_t>(v & 0xffu);
+      p[1] = static_cast<uint8_t>(v >> 8);
+    };
+
+    const bool is_5g = (_channel > 14);
+
+    uint8_t *phy = vht_ra + 8;
+    put_le16(phy, 0x0015u); /* STA_REC_PHY */
+    put_le16(phy + 2, static_cast<uint16_t>(kPhyBytes));
+    put_le16(phy + 4, is_5g ? 0x0540u : 0x0fffu);
+    phy[6] = is_5g ? static_cast<uint8_t>((1u << 3) | (1u << 4) | (1u << 5))
+                   : static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 4)); /* OFDM|HT|VHT */
+    phy[7] = 0x1du; /* HT AMPDU: 16 KiB, 16 us fallback */
+
+    uint8_t *ra = phy + kPhyBytes;
+    put_le16(ra, 0x0001u); /* STA_REC_RA */
+    put_le16(ra + 2, static_cast<uint16_t>(kRaBytes));
+    put_le16(ra + 4, is_5g ? 0x3fc0u : 0x3fcfu); /* Legacy rates */
+    ra[6] = 0xffu; /* HT 1SS MCS 0-7 */
+    ra[7] = 0xffu; /* HT 2SS MCS 8-15 */
+
+    uint8_t *st = ra + kRaBytes;
+    put_le16(st, 0x0007u); /* STA_REC_STATE */
+    put_le16(st + 2, static_cast<uint16_t>(kStateBytes));
+    st[8] = 2; /* Associated */
+    st[9] = is_5g ? static_cast<uint8_t>(2u | (1u << 4)) : 0u; /* 80 MHz + 2 VHT streams */
+
+    if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, vht_ra, sizeof(vht_ra), true)) {
+      log("WARNING: peer VHT/RA STA_REC_UPDATE failed for wcid=" + std::to_string(wcid));
+    }
+  }
   return true;
 }
 
@@ -2056,7 +2102,10 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
 
   tx_ring_reclaim(_tx_data);
   const uint32_t next = (_tx_data.head + 1) % _tx_data.count;
-  if (next == _tx_data.tail) return false;
+  if (next == _tx_data.tail) {
+    _stat_tx_full++;
+    return false;
+  }
 
   const uint32_t idx = _tx_data.head;
   std::memcpy(_tx_data.bufs[idx].va, frame, len);
@@ -2094,27 +2143,32 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
             field_prep(MT_TXD1_TID, tid) |
             field_prep(MT_TXD1_HDR_FORMAT, MT_HDR_FORMAT_802_11) |
             field_prep(MT_TXD1_HDR_INFO, static_cast<uint32_t>(hdr_len / 2));
+  /* When HW TX BlockAck (A-MPDU) is active on a peer WCID, clear FIX_RATE and
+   * leave TXD6=0 so MT7922 firmware Rate Adaptation (RA) dynamically picks
+   * HE (Wi-Fi 6) / VHT 80 MHz 2SS MCS 0-11 without stalling on fixed-rate drops. */
   txwi[2] = field_prep(MT_TXD2_FRAME_TYPE, fc_type) |
             field_prep(MT_TXD2_SUB_TYPE, fc_stype) |
             field_prep(MT_TXD2_MULTICAST, multicast ? 1u : 0u) |
-            MT_TXD2_FIX_RATE | MT_TXD2_HTC_VLD;
+            (use_tx_ba ? 0u : (MT_TXD2_FIX_RATE | MT_TXD2_HTC_VLD));
   txwi[3] = field_prep(MT_TXD3_REM_TX_COUNT, no_ack ? 1u : 7u) |
             (use_tx_ba ? 0u : MT_TXD3_BA_DISABLE) | MT_TXD3_SN_VALID |
             field_prep(MT_TXD3_SEQ, (sc >> 4) & 0xfffu) |
             (no_ack ? MT_TXD3_NO_ACK : 0u);
-  if (params.is_vht) {
-    txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
-              field_prep(MT_TXD6_BW, params.bw) |
-              field_prep(MT_TXD6_SGI, params.sgi ? 1u : 0u) |
-              field_prep(MT_TXD6_TX_RATE, vht_rate_val(params.mcs, params.nss));
-  } else if (params.is_ht) {
-    txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
-              field_prep(MT_TXD6_BW, params.bw) |
-              field_prep(MT_TXD6_SGI, params.sgi ? 1u : 0u) |
-              field_prep(MT_TXD6_TX_RATE, ht_rate_val(params.mcs));
-  } else {
-    txwi[6] = MT_TXD6_FIXED_BW |
-              field_prep(MT_TXD6_TX_RATE, ofdm_rate_val(params.rate_mbps));
+  if (!use_tx_ba) {
+    if (params.is_vht) {
+      txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
+                field_prep(MT_TXD6_BW, params.bw) |
+                field_prep(MT_TXD6_SGI, params.sgi ? 1u : 0u) |
+                field_prep(MT_TXD6_TX_RATE, vht_rate_val(params.mcs, params.nss));
+    } else if (params.is_ht) {
+      txwi[6] = MT_TXD6_FIXED_BW | MT_TXD6_LDPC |
+                field_prep(MT_TXD6_BW, params.bw) |
+                field_prep(MT_TXD6_SGI, params.sgi ? 1u : 0u) |
+                field_prep(MT_TXD6_TX_RATE, ht_rate_val(params.mcs));
+    } else {
+      txwi[6] = MT_TXD6_FIXED_BW |
+                field_prep(MT_TXD6_TX_RATE, ofdm_rate_val(params.rate_mbps));
+    }
   }
   txwi[7] = field_prep(MT_TXD7_TYPE, fc_type) |
             field_prep(MT_TXD7_SUB_TYPE, fc_stype) |
@@ -2136,6 +2190,8 @@ bool MtkDevice::transmit(const uint8_t *frame, size_t len, const TxParams &param
   plat::mem_barrier();
 
   _tx_data.head = next;
+  _stat_tx_ok++;
+  if (use_tx_ba) _stat_tx_ba++;
   if (kick) {
     wr(_tx_data.reg_base + 0x8, _tx_data.head);
     _tx_pending_kick = false;
@@ -2223,9 +2279,12 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
       }
       RxFrame f;
       if (parse_rx_packet(_rx_pkt_buf.data(), _rx_pkt_buf.size(), f)) {
+        _stat_rx_ok++;
         snoop_rx_ba(f.data, f.len);
         if (on_rx) on_rx(f);
         count++;
+      } else {
+        _stat_rx_non80211++;
       }
     }
     if (uncommited > 0) rx_ring_commit(ring);
@@ -2233,6 +2292,26 @@ size_t MtkDevice::poll(const RxHandler &on_rx) {
   /* MT7921/MT7922 delivers 802.11 frames on both RX ring 2 (data) and ring 4 (MCU/mgmt). */
   drain_rx(_rx_data);
   drain_rx(_rx_mcu_wa);
+
+  if (_verbose) {
+    const uint64_t now = now_ms();
+    if (_stat_last_ms == 0) {
+      _stat_last_ms = now;
+    } else if (now - _stat_last_ms >= 3000) {
+      _stat_last_ms = now;
+      log("hw: tx=" + std::to_string(_stat_tx_ok) + "(ba=" + std::to_string(_stat_tx_ba) +
+          ",full=" + std::to_string(_stat_tx_full) + ") rx=" + std::to_string(_stat_rx_ok) +
+          "(non80211=" + std::to_string(_stat_rx_non80211) + ") txd=" +
+          std::to_string(rr(_tx_data.reg_base + 0x8)) + "/" +
+          std::to_string(rr(_tx_data.reg_base + 0xc)) + " rxd=" +
+          std::to_string(rr(_rx_data.reg_base + 0x8)) + "/" +
+          std::to_string(rr(_rx_data.reg_base + 0xc)) + " rxw=" +
+          std::to_string(rr(_rx_mcu_wa.reg_base + 0x8)) + "/" +
+          std::to_string(rr(_rx_mcu_wa.reg_base + 0xc)) + " mib_tx=" +
+          std::to_string(rr(0x820ed054u) & 0xffffffu) + " mib_rx=" +
+          std::to_string(rr(0x820ed058u) & 0xffffffu));
+    }
+  }
   return count;
 }
 
