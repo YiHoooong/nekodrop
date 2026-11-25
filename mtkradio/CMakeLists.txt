@@ -25,3 +25,16 @@ target_include_directories(mtkradio PRIVATE src ../iwxradio/src ../driver/regpro
 target_compile_definitions(mtkradio PRIVATE ${MTK_DEFS})
 target_compile_options(mtkradio PRIVATE ${MTK_OPTS})
 target_link_libraries(mtkradio PRIVATE setupapi winmm advapi32)
+
+# Shared C-ABI core library for direct in-process embedding (zero Named Pipe IPC).
+add_library(mtkradio_core SHARED
+  src/mtk_capi.cpp
+  src/mtk_dev.cpp
+  src/mtk_dma.cpp
+  ../iwxradio/src/proxy.cpp
+  ../iwxradio/src/plat_win.cpp
+)
+target_include_directories(mtkradio_core PRIVATE src ../iwxradio/src ../driver/regproxy)
+target_compile_definitions(mtkradio_core PRIVATE ${MTK_DEFS} MTKRADIO_CORE_EXPORTS)
+target_compile_options(mtkradio_core PRIVATE ${MTK_OPTS})
+target_link_libraries(mtkradio_core PRIVATE setupapi winmm advapi32)
